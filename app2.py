@@ -13,6 +13,11 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import roc_auc_score
+from sklearn.model_selection import StratifiedKFold, cross_val_predict
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 
 import nfl_data as nd
 
@@ -96,6 +101,35 @@ def cached_combine_frames(_engine, cfg, drill_name, nfl_ids):
 @st.cache_data(show_spinner="Loading selected game tracking frames…", ttl=3600)
 def cached_game_frames(_engine, cfg, nfl_ids):
     return nd.load_game_tracking_frames(_engine, list(nfl_ids))
+
+
+@st.cache_data(show_spinner=False, ttl=3600)
+def cached_cut_drill_types(_engine, cfg):
+    return nd.load_cut_drill_types(_engine)
+
+
+@st.cache_data(show_spinner="Loading selected database tracks and finding cut events…", ttl=3600)
+def cached_cut_analysis(_engine, cfg, drill_types, nfl_ids):
+    if not drill_types or not nfl_ids:
+        return pd.DataFrame(), pd.DataFrame()
+
+    frames = nd.load_cut_frames(_engine, list(drill_types), list(nfl_ids))
+    if frames.empty:
+        return frames, pd.DataFrame()
+    group_cols = ["nfl_id", "drill_type", "drill_name", "attempt"]
+
+    event_rows = []
+    for group_key, track in frames.groupby(group_cols, sort=False, dropna=False):
+        events = nd.cut_events_for_track(track)
+        if events.empty:
+            continue
+        for column, value in zip(group_cols, group_key):
+            events[column] = value
+        events["combine_weight_lb"] = track["combine_weight_lb"].dropna().iloc[0] if track["combine_weight_lb"].notna().any() else np.nan
+        event_rows.append(events)
+    if not event_rows:
+        return frames, pd.DataFrame()
+    return frames, pd.concat(event_rows, ignore_index=True)
 
 
 cfg = st.session_state["engine_cfg"][:4]  # cache key without password
@@ -464,9 +498,9 @@ st.session_state.setdefault("panels", [])
 # Tabs
 # --------------------------------------------------------------------------- #
 
-tab_dash, tab_rel, tab_corr, tab_cohort, tab_model, tab_profile, tab_trk, tab_insights, tab_sql, tab_data = st.tabs(
+tab_dash, tab_rel, tab_corr, tab_cohort, tab_model, tab_profile, tab_trk, tab_cut, tab_insights, tab_sql, tab_data = st.tabs(
     ["📊 Dashboard builder", "🔗 Relationship finder", "🧩 Correlation matrix", "🎯 Cohorts",
-     "🤖 Model & hidden gems", "👤 Player profile", "🏃 Tracking viewer", "📈 Jerk & spectrum",
+    "🤖 Model & hidden gems", "👤 Player profile", "🏃 Tracking viewer", "📐 Cut mechanics", "📈 Jerk & spectrum",
      "🧮 SQL console", "🗂 Data"]
 )
 
@@ -1041,6 +1075,194 @@ with tab_trk:
         st.dataframe(df[df["nfl_id"].isin(chosen_ids)][cols_show], hide_index=True, width="stretch")
     else:
         st.info("Pick one or more players to overlay their runs.")
+
+# ---- Change-of-direction mechanics --------------------------------------- #
+with tab_cut:
+    st.markdown(
+        "Analyze combine change-of-direction mechanics from x/y tracking. Coordinates are differentiated "
+        "in yards and converted to SI units; combine weight is joined from the `combine_results` table by "
+        "`nfl_id` and converted from pounds to kilograms for kinetic energy."
+    )
+    if ENGINE is None:
+        st.warning("Cut analysis requires an active PostgreSQL connection.")
+    else:
+        available_cut_types = cached_cut_drill_types(ENGINE, cfg)
+        default_cut_types = [
+            drill_type for drill_type in available_cut_types
+            if "THREE_CONE" in drill_type.upper() or "SHUTTLE" in drill_type.upper()
+        ]
+        selected_cut_types = st.multiselect(
+            "Drill type",
+            available_cut_types,
+            default=default_cut_types,
+            help="Select agility tests such as THREE_CONE and SHUTTLE, or positional SKILL_DRILLS types.",
+            key="cut_drill_types",
+        )
+        position_groups = sorted(df["pos_group"].dropna().unique())
+        preferred_groups = [group for group in ["WR", "DB", "DL", "LB"] if group in position_groups]
+        selected_cut_groups = st.multiselect(
+            "Position groups", position_groups, default=preferred_groups, key="cut_position_groups"
+        )
+        cut_candidates = df[df["pos_group"].isin(selected_cut_groups)].copy()
+        cut_ids = tuple(sorted(pd.to_numeric(cut_candidates["nfl_id"], errors="coerce").dropna().astype(int).unique()))
+
+        if not selected_cut_types:
+            st.info("Select one or more drill types to analyze.")
+        elif not cut_ids:
+            st.info("No players in the selected position groups match the sidebar filters.")
+        else:
+            cut_frames, cut_events = cached_cut_analysis(ENGINE, cfg, tuple(selected_cut_types), cut_ids)
+            if cut_frames.empty or cut_events.empty:
+                st.info("No database tracking records produced a matched angular-velocity peak and local speed minimum.")
+            else:
+                player_info = cut_candidates[
+                    ["nfl_id", "display_name", "position", "pos_group", "draft_overall_pick", "career_games_started"]
+                ].drop_duplicates("nfl_id")
+                cut_metrics = (
+                    cut_events.groupby("nfl_id", as_index=False)
+                    .agg(
+                        cut_events=("apex_time", "size"),
+                        angular_velocity_rad_s=("angular_velocity_rad_s", "mean"),
+                        angular_speed_rad_s=("angular_speed_rad_s", "mean"),
+                        entry_ke_j=("entry_ke_j", "mean"),
+                        apex_ke_j=("apex_ke_j", "mean"),
+                        delta_ke_j=("delta_ke_j", "mean"),
+                        ke_decay_ratio=("ke_decay_ratio", "mean"),
+                        peak_braking_m_s2=("peak_braking_m_s2", "mean"),
+                        reacceleration_burst_m_s2=("reacceleration_burst_m_s2", "mean"),
+                        turn_efficiency_s=("turn_efficiency_s", "mean"),
+                        combine_weight_lb=("combine_weight_lb", "first"),
+                    )
+                )
+                cut_players = cut_metrics.merge(player_info, on="nfl_id", how="left")
+                cut_players["career_games_started"] = pd.to_numeric(cut_players["career_games_started"], errors="coerce")
+
+                kpi_cols = st.columns(4)
+                kpi_cols[0].metric("Players with detected cuts", f"{cut_players['nfl_id'].nunique():,}")
+                kpi_cols[1].metric("Matched cut apexes", f"{len(cut_events):,}")
+                kpi_cols[2].metric("Mean KE retained", f"{100 * cut_events['ke_decay_ratio'].mean():.1f}%")
+                kpi_cols[3].metric("Mean re-acceleration", f"{cut_events['reacceleration_burst_m_s2'].mean():.2f} m/s²")
+
+                st.caption(
+                    "Apexes pair a local maximum in absolute angular velocity with the nearest local speed minimum "
+                    "within 0.15 s (or 2.5 frames). Entry is interpolated 0.3 s before the speed minimum. "
+                    "Braking is the minimum tangential acceleration from entry to apex; the burst is the maximum "
+                    "within 0.5 s after apex."
+                )
+                event_view = cut_players.merge(
+                    cut_events.groupby("nfl_id", as_index=False)["drill_type"].agg(lambda values: ", ".join(sorted(set(values)))),
+                    on="nfl_id", how="left",
+                ).rename(columns={"drill_type": "drill_types"})
+                display_cols = [
+                    "display_name", "position", "drill_types", "cut_events", "combine_weight_lb",
+                    "entry_ke_j", "apex_ke_j", "delta_ke_j", "ke_decay_ratio", "angular_speed_rad_s",
+                    "peak_braking_m_s2", "reacceleration_burst_m_s2", "turn_efficiency_s",
+                    "draft_overall_pick", "career_games_started",
+                ]
+                st.dataframe(
+                    event_view[display_cols].sort_values("ke_decay_ratio", ascending=False).round(3),
+                    hide_index=True, width="stretch",
+                )
+
+                labels = {
+                    int(row.nfl_id): f"{row.display_name} ({row.position})"
+                    for row in cut_players.itertuples()
+                }
+                plot_ids = st.multiselect(
+                    "Players to inspect (max 6)",
+                    list(labels),
+                    default=list(labels)[: min(3, len(labels))],
+                    format_func=lambda player_id: labels[player_id],
+                    max_selections=6,
+                    key="cut_plot_players",
+                )
+                if plot_ids:
+                    selected_frames = cut_frames[cut_frames["nfl_id"].isin(plot_ids)]
+                    selected_events = cut_events[cut_events["nfl_id"].isin(plot_ids)]
+                    signal_parts, apex_parts = [], []
+                    track_cols = ["nfl_id", "drill_type", "drill_name", "attempt"]
+                    for group_key, track in selected_frames.groupby(track_cols, sort=False, dropna=False):
+                        signals = nd.cut_track_signals(track)
+                        if signals.empty:
+                            continue
+                        player_id, drill_type, drill_name, attempt = group_key
+                        signals["run"] = f"{labels[int(player_id)]} · {drill_name} · attempt {attempt}"
+                        signal_parts.append(signals)
+                        matches = selected_events
+                        for column, value in zip(track_cols, group_key):
+                            matches = matches[matches[column] == value]
+                        for _, event in matches.iterrows():
+                            apex_row = signals.loc[(signals["t"] - event["apex_time"]).abs().idxmin()]
+                            apex_parts.append(apex_row)
+
+                    if signal_parts:
+                        signals = pd.concat(signal_parts, ignore_index=True)
+                        apexes = pd.DataFrame(apex_parts)
+                        left, right = st.columns(2)
+                        path_fig = px.line(signals, x="x", y="y", color="run", title="Combine path and detected cut apexes")
+                        path_fig.add_trace(go.Scatter(
+                            x=apexes["x"], y=apexes["y"], mode="markers",
+                            marker=dict(color="#d62728", size=10, symbol="x"), name="Cut apex",
+                        ))
+                        path_fig.update_yaxes(scaleanchor="x", title="y (yd)")
+                        left.plotly_chart(path_fig, width="stretch")
+
+                        angular_fig = px.line(
+                            signals, x="t", y="angular_velocity_rad_s", color="run",
+                            title="Instantaneous angular velocity from x/y",
+                        )
+                        angular_fig.add_trace(go.Scatter(
+                            x=apexes["t"], y=apexes["angular_velocity_rad_s"], mode="markers",
+                            marker=dict(color="#d62728", size=9, symbol="x"), name="Cut apex",
+                        ))
+                        angular_fig.update_xaxes(title="Time from attempt start (s)")
+                        angular_fig.update_yaxes(title="Angular velocity (rad/s)")
+                        right.plotly_chart(angular_fig, width="stretch")
+
+                        speed_fig = px.line(
+                            signals, x="t", y="speed_m_s", color="run", title="Coordinate-derived speed around each cut"
+                        )
+                        speed_fig.add_trace(go.Scatter(
+                            x=apexes["t"], y=apexes["speed_m_s"], mode="markers",
+                            marker=dict(color="#d62728", size=9, symbol="x"), name="Cut apex",
+                        ))
+                        speed_fig.update_xaxes(title="Time from attempt start (s)")
+                        speed_fig.update_yaxes(title="Speed (m/s)")
+                        st.plotly_chart(speed_fig, width="stretch")
+
+                st.subheader("Starter probability model")
+                st.caption(
+                    "Exploratory player-level logistic regression: starter = at least 10 career games started, "
+                    "matching the existing survival-analysis definition. Event metrics are averaged per player; "
+                    "predictors are KE loss (J), re-acceleration (m/s²), combine weight (kg), and overall draft pick."
+                )
+                model_data = cut_players.copy()
+                model_data["combine_weight_kg"] = model_data["combine_weight_lb"] * 0.45359237
+                model_features = ["delta_ke_j", "reacceleration_burst_m_s2", "combine_weight_kg", "draft_overall_pick"]
+                model_data[model_features] = model_data[model_features].apply(pd.to_numeric, errors="coerce")
+                model_data = model_data.replace([np.inf, -np.inf], np.nan).dropna(subset=model_features + ["career_games_started"])
+                model_data["starter"] = (model_data["career_games_started"] >= 10).astype(int)
+                class_counts = model_data["starter"].value_counts()
+                if len(class_counts) < 2 or int(class_counts.min()) < 3:
+                    st.info(f"At least three starters and three non-starters with complete predictors are needed; n={len(model_data)}.")
+                else:
+                    folds = min(5, int(class_counts.min()))
+                    estimator = make_pipeline(StandardScaler(), LogisticRegression(max_iter=2000))
+                    cv = StratifiedKFold(n_splits=folds, shuffle=True, random_state=42)
+                    probabilities = cross_val_predict(
+                        estimator, model_data[model_features], model_data["starter"],
+                        cv=cv, method="predict_proba",
+                    )[:, 1]
+                    estimator.fit(model_data[model_features], model_data["starter"])
+                    auc = roc_auc_score(model_data["starter"], probabilities)
+                    st.metric("Out-of-fold ROC AUC", f"{auc:.3f}", help=f"{folds}-fold stratified cross-validation; n={len(model_data)}.")
+                    coefficients = estimator[-1].coef_[0]
+                    coefficient_table = pd.DataFrame({
+                        "predictor": model_features,
+                        "standardized_coefficient": coefficients,
+                        "odds_ratio_per_sd": np.exp(coefficients),
+                    })
+                    st.dataframe(coefficient_table.round(3), hide_index=True, width="stretch")
 
 # ---- Jerk and spectrum insights ------------------------------------------ #
 with tab_insights:

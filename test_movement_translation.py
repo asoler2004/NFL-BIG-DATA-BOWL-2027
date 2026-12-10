@@ -179,6 +179,35 @@ class MovementTranslationMetricTests(unittest.TestCase):
         peak_frequency = spectrum.loc[spectrum["power"].idxmax(), "frequency_hz"]
         self.assertAlmostEqual(peak_frequency, 1.0)
 
+    def test_cut_event_uses_coordinate_kinematics_and_mass_for_energy(self):
+        times = np.arange(0, 1.001, 0.01)
+        speed = 15 - 7 * np.exp(-((times - 0.5) / 0.08) ** 2)
+        angular_velocity = 2.5 * np.exp(-((times - 0.5) / 0.08) ** 2)
+        heading = np.cumsum(angular_velocity) * (times[1] - times[0])
+        x = np.cumsum(speed * np.cos(heading)) * (times[1] - times[0])
+        y = np.cumsum(speed * np.sin(heading)) * (times[1] - times[0])
+        frames = pd.DataFrame({
+            "t": times,
+            "x": x,
+            "y": y,
+            "combine_weight": 200,
+        })
+
+        events = nd.cut_events_for_track(frames)
+
+        self.assertEqual(len(events), 1)
+        event = events.iloc[0]
+        self.assertAlmostEqual(event["apex_time"], 0.5, delta=0.03)
+        self.assertGreater(event["angular_speed_rad_s"], 0)
+        self.assertLess(event["ke_decay_ratio"], 0.5)
+        self.assertAlmostEqual(
+            event["entry_ke_j"],
+            0.5 * (200 * 0.45359237) * event["entry_speed_m_s"] ** 2,
+        )
+        self.assertLess(event["peak_braking_m_s2"], 0)
+        self.assertGreater(event["reacceleration_burst_m_s2"], 0)
+        self.assertGreater(event["turn_efficiency_s"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,7 +6,7 @@ combine_tracking, player_career_successes).
 ## Run
 
 ```bash
-pip install -r requirements.txt
+pip install -r requirements2.txt
 streamlit run app2.py
 ```
 
@@ -38,6 +38,9 @@ SELECT/WITH inside a read-only transaction).
 - **Model & hidden gems** – cross-validated comparison of feature sets (pick only / combine /
   combine + tracking …), permutation importance, and players who over/under-perform the model.
 - **Tracking viewer** – overlay runs (x/y path, speed or acceleration vs time) for any drill.
+- **Cut mechanics** – filter `drill_type` across agility and positional skill drills; derive cut apexes,
+  angular velocity, kinetic-energy retention/decay, braking, re-acceleration, and turn-efficiency duration
+  from coordinate tracks, then compare player-level starter probabilities with cross-validated logistic regression.
 - **Jerk & spectrum** – compare distance, speed, acceleration, and jerk time series for selected combine drills
   or NFL game-tracking plays; inspect per-run jerk statistics, detrended power spectra, and exploratory
   spectral-feature relationships with career outcomes by selected position/player cohort.
@@ -64,6 +67,12 @@ SELECT/WITH inside a read-only transaction).
   or game play (`yd/s³`). Summary features include mean jerk and maximum absolute jerk for the 40-yard dash,
   selected drills, and game tracking. The insights tab computes a linearly detrended periodogram after resampling
   each track at its median frame interval; frequency features are averaged across the selected player's tracks.
+- Change of direction: per-attempt apexes pair a local maximum of absolute angular velocity from unwrapped x/y
+  heading with the nearest local speed minimum. Coordinate speed is converted from yd/s to m/s and combine weight
+  from lb to kg for kinetic energy in joules. Entry speed is interpolated 0.3 s before apex; braking covers entry
+  to apex, re-acceleration covers the following 0.5 s, and efficiency duration integrates time below 60% of entry
+  speed. Starter modeling uses players with at least 10 career starts and reports out-of-fold ROC AUC; results are
+  exploratory and do not correct for career exposure/censoring or substitute for unavailable PFF/DYAR outcomes.
 - Career: totals, per-season rates, `start_rate`, `all_pro_pts`, and `success_index`
   (mean percentile within position × draft year of the metrics you choose in the sidebar).
 

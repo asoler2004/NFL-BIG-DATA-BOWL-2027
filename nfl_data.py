@@ -547,6 +547,57 @@ def load_frames(engine, drill_name: str, nfl_ids: list[int]) -> pd.DataFrame:
     return add_jerk(df, group_cols)
 
 
+def load_cut_drill_types(engine) -> list[str]:
+    """Distinct PLAYER drill types available for change-of-direction analysis."""
+    sql = text(
+        """
+        SELECT DISTINCT drill_type
+        FROM combine_tracking
+        WHERE entity_type = 'PLAYER' AND drill_type IS NOT NULL
+        ORDER BY drill_type
+        """
+    )
+    with engine.connect() as conn:
+        result = pd.read_sql(sql, conn)
+    return result["drill_type"].dropna().astype(str).tolist()
+
+
+def load_cut_frames(engine, drill_types: list[str], nfl_ids: list[int]) -> pd.DataFrame:
+    """Load selected combine tracks and combine mass from PostgreSQL by player id."""
+    columns = [
+        "nfl_id", "drill_type", "drill_name", "attempt", "time", "x", "y", "combine_weight_lb",
+    ]
+    if not drill_types or not nfl_ids:
+        return pd.DataFrame(columns=columns + ["t"])
+    sql = text(
+        """
+        SELECT t.nfl_id, t.drill_type, t.drill_name, t.attempt, t."time", t.x, t.y,
+               c.combine_weight AS combine_weight_lb
+        FROM combine_tracking AS t
+        LEFT JOIN combine_results AS c ON c.nfl_id = t.nfl_id
+        WHERE t.entity_type = 'PLAYER'
+          AND t.drill_type = ANY(:drill_types)
+          AND t.nfl_id = ANY(:ids)
+        ORDER BY t.nfl_id, t.drill_type, t.drill_name, t.attempt, t."time"
+        """
+    )
+    with engine.connect() as conn:
+        frames = pd.read_sql(
+            sql,
+            conn,
+            params={"drill_types": list(drill_types), "ids": [int(player_id) for player_id in nfl_ids]},
+        )
+    for column in ["x", "y", "combine_weight_lb"]:
+        frames[column] = pd.to_numeric(frames[column], errors="coerce")
+    frames["time"] = pd.to_datetime(frames["time"], errors="coerce")
+    frames = frames.dropna(subset=["time", "x", "y"])
+    group_cols = ["nfl_id", "drill_type", "drill_name", "attempt"]
+    frames["t"] = frames.groupby(group_cols)["time"].transform(
+        lambda values: (values - values.min()).dt.total_seconds()
+    )
+    return frames
+
+
 def add_jerk(frames: pd.DataFrame, group_cols: list[str]) -> pd.DataFrame:
     """Add acceleration's time derivative (yd/s³) independently within each track."""
     out = frames.copy()
@@ -568,6 +619,130 @@ def add_jerk(frames: pd.DataFrame, group_cols: list[str]) -> pd.DataFrame:
         jerk = np.gradient(unique_accel, unique_times)
         out.loc[group.index[valid_positions[unique_idx]], "jerk"] = jerk
     return out
+
+
+def cut_events_for_track(frames: pd.DataFrame) -> pd.DataFrame:
+    """Detect cut apexes from x/y coordinates and return per-apex mechanics.
+
+    Tracking coordinates and coordinate-derived speeds are in yards; mass is
+    read from ``combine_weight`` in pounds and converted to kilograms.
+    """
+    columns = [
+        "apex_time", "angular_velocity_rad_s", "angular_speed_rad_s", "entry_speed_m_s", "apex_speed_m_s",
+        "entry_ke_j", "apex_ke_j", "delta_ke_j", "ke_decay_ratio",
+        "peak_braking_m_s2", "reacceleration_burst_m_s2", "turn_efficiency_s",
+    ]
+    track = cut_track_signals(frames)
+    if track.empty:
+        return pd.DataFrame(columns=columns)
+
+    times = track["t"].to_numpy(dtype=float)
+    speed_yd_s = track["speed_yd_s"].to_numpy(dtype=float)
+    speed_m_s = track["speed_m_s"].to_numpy(dtype=float)
+    angular_velocity = track["angular_velocity_rad_s"].to_numpy(dtype=float)
+    acceleration_m_s2 = track["acceleration_m_s2"].to_numpy(dtype=float)
+
+    median_dt = float(np.median(np.diff(times)))
+    omega_magnitude = np.abs(angular_velocity)
+    omega_prominence = max(0.25, float(np.nanmax(omega_magnitude)) * 0.1)
+    speed_prominence = max(0.1, float(np.nanmax(speed_yd_s)) * 0.02)
+    omega_peaks, _ = signal.find_peaks(omega_magnitude, prominence=omega_prominence, distance=2)
+    speed_minima, _ = signal.find_peaks(-speed_yd_s, prominence=speed_prominence, distance=2)
+    if not len(omega_peaks) or not len(speed_minima):
+        return pd.DataFrame(columns=columns)
+
+    # Pair each sharp angular-velocity peak with the nearest local speed minimum.
+    match_window = max(0.15, median_dt * 2.5)
+    paired = {}
+    for angular_idx in omega_peaks:
+        nearest = min(speed_minima, key=lambda idx: abs(times[idx] - times[angular_idx]))
+        if abs(times[nearest] - times[angular_idx]) <= match_window:
+            if nearest not in paired or omega_magnitude[angular_idx] > omega_magnitude[paired[nearest]]:
+                paired[nearest] = angular_idx
+
+    weight_lb = pd.to_numeric(track.get("combine_weight_lb", track.get("combine_weight")), errors="coerce")
+    if isinstance(weight_lb, pd.Series):
+        weight_lb = weight_lb.dropna()
+        mass_kg = float(weight_lb.iloc[0]) * 0.45359237 if not weight_lb.empty else np.nan
+    else:
+        mass_kg = np.nan
+
+    rows = []
+    for apex_idx, angular_idx in paired.items():
+        apex_time = float(times[apex_idx])
+        entry_time = apex_time - 0.3
+        if entry_time < times[0]:
+            continue
+        entry_speed = float(np.interp(entry_time, times, speed_m_s))
+        apex_speed = float(speed_m_s[apex_idx])
+        entry_ke = 0.5 * mass_kg * entry_speed**2 if np.isfinite(mass_kg) else np.nan
+        apex_ke = 0.5 * mass_kg * apex_speed**2 if np.isfinite(mass_kg) else np.nan
+
+        braking_mask = (times >= entry_time) & (times <= apex_time)
+        burst_mask = (times >= apex_time) & (times <= apex_time + 0.5)
+        braking = float(np.nanmin(acceleration_m_s2[braking_mask])) if braking_mask.any() else np.nan
+        burst = float(np.nanmax(acceleration_m_s2[burst_mask])) if burst_mask.any() else np.nan
+
+        threshold = 0.6 * entry_speed
+        efficiency_duration = 0.0
+        for i, dt in enumerate(np.diff(times)):
+            left, right = speed_m_s[i], speed_m_s[i + 1]
+            if left < threshold and right < threshold:
+                efficiency_duration += dt
+            elif left < threshold <= right:
+                efficiency_duration += dt * (threshold - left) / (right - left)
+            elif right < threshold <= left:
+                efficiency_duration += dt * (threshold - right) / (left - right)
+
+        rows.append({
+            "apex_time": apex_time,
+            "angular_velocity_rad_s": float(angular_velocity[angular_idx]),
+            "angular_speed_rad_s": float(omega_magnitude[angular_idx]),
+            "entry_speed_m_s": entry_speed,
+            "apex_speed_m_s": apex_speed,
+            "entry_ke_j": entry_ke,
+            "apex_ke_j": apex_ke,
+            "delta_ke_j": entry_ke - apex_ke if np.isfinite(entry_ke) and np.isfinite(apex_ke) else np.nan,
+            "ke_decay_ratio": (apex_speed / entry_speed) ** 2 if entry_speed > 0 else np.nan,
+            "peak_braking_m_s2": braking,
+            "reacceleration_burst_m_s2": burst,
+            "turn_efficiency_s": float(efficiency_duration),
+        })
+    return pd.DataFrame(rows, columns=columns)
+
+
+def cut_track_signals(frames: pd.DataFrame) -> pd.DataFrame:
+    """Return time-aligned speed, heading rate, and tangential acceleration from x/y."""
+    columns = ["t", "x", "y", "speed_yd_s", "speed_m_s", "angular_velocity_rad_s", "acceleration_m_s2"]
+    if frames.empty or not {"x", "y"}.issubset(frames.columns):
+        return pd.DataFrame(columns=columns)
+    track = frames.copy()
+    if "t" not in track:
+        if "time" not in track:
+            return pd.DataFrame(columns=columns)
+        track["time"] = pd.to_datetime(track["time"], errors="coerce")
+        track = track.dropna(subset=["time"])
+        if track.empty:
+            return pd.DataFrame(columns=columns)
+        track["t"] = (track["time"] - track["time"].min()).dt.total_seconds()
+    for column in ["t", "x", "y"]:
+        track[column] = pd.to_numeric(track[column], errors="coerce")
+    track = track.dropna(subset=["t", "x", "y"]).sort_values("t")
+    track = track.drop_duplicates("t", keep="first")
+    if len(track) < 7:
+        return pd.DataFrame(columns=columns)
+    times = track["t"].to_numpy(dtype=float)
+    if not np.isfinite(times).all() or np.any(np.diff(times) <= 0):
+        return pd.DataFrame(columns=columns)
+    vx = np.gradient(track["x"].to_numpy(dtype=float), times)
+    vy = np.gradient(track["y"].to_numpy(dtype=float), times)
+    speed_yd_s = np.hypot(vx, vy)
+    heading = np.unwrap(np.arctan2(vy, vx))
+    track["speed_yd_s"] = speed_yd_s
+    track["speed_m_s"] = speed_yd_s * 0.9144
+    track["angular_velocity_rad_s"] = np.gradient(heading, times)
+    track["acceleration_m_s2"] = np.gradient(track["speed_m_s"].to_numpy(), times)
+    return track
 
 
 def prepare_game_tracking_frames(df: pd.DataFrame) -> pd.DataFrame:
