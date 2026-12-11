@@ -13,6 +13,8 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
+import statsmodels.duration.hazard_regression as sm_hr
+from statsmodels.duration.survfunc import SurvfuncRight
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
 from sklearn.model_selection import StratifiedKFold, cross_val_predict
@@ -498,9 +500,10 @@ st.session_state.setdefault("panels", [])
 # Tabs
 # --------------------------------------------------------------------------- #
 
-tab_dash, tab_rel, tab_corr, tab_cohort, tab_model, tab_profile, tab_trk, tab_cut, tab_insights, tab_sql, tab_data = st.tabs(
+tab_dash, tab_rel, tab_corr, tab_cohort, tab_model, tab_profile, tab_trk, tab_cut, tab_cox, tab_insights, tab_sql, tab_data = st.tabs(
     ["📊 Dashboard builder", "🔗 Relationship finder", "🧩 Correlation matrix", "🎯 Cohorts",
-    "🤖 Model & hidden gems", "👤 Player profile", "🏃 Tracking viewer", "📐 Cut mechanics", "📈 Jerk & spectrum",
+    "🤖 Model & hidden gems", "👤 Player profile", "🏃 Tracking viewer", "📐 Cut mechanics", "⌛ Cox survival",
+     "📈 Jerk & spectrum",
      "🧮 SQL console", "🗂 Data"]
 )
 
@@ -1263,6 +1266,264 @@ with tab_cut:
                         "odds_ratio_per_sd": np.exp(coefficients),
                     })
                     st.dataframe(coefficient_table.round(3), hide_index=True, width="stretch")
+
+# ---- Cox survival analysis ------------------------------------------------ #
+with tab_cox:
+    st.subheader("Cox model for starter-milestone trajectory")
+    st.warning(
+        "The database contains career totals, not roster-exit dates, weekly status, starter-loss events, or contract outcomes. "
+        "This Cox model therefore treats reaching a chosen starter threshold as the event and career games active as "
+        "follow-up time. It is an aggregate milestone proxy, not a true roster-exit hazard or second-contract probability."
+    )
+    st.caption(
+        "Kinematic predictors are player-level means across detected combine cut apexes. The model uses active games "
+        "as its time scale; milestone crossing times are not recorded, so fitted event times are approximate."
+    )
+
+    available_cox_types = cached_cut_drill_types(ENGINE, cfg)
+    default_cox_types = [
+        drill_type for drill_type in available_cox_types
+        if "THREE_CONE" in drill_type.upper()
+        or "SHUTTLE" in drill_type.upper()
+        or "SKILL_DRILLS_" in drill_type.upper()
+    ]
+    cox_feature_labels = {
+        "cut_event_count": "Detected cut-event count",
+        "ke_decay_ratio": "KE retained ratio",
+        "delta_ke_j": "KE loss (J)",
+        "angular_speed_rad_s": "Angular speed (rad/s)",
+        "peak_braking_m_s2": "Peak braking (m/s²)",
+        "reacceleration_burst_m_s2": "Re-acceleration burst (m/s²)",
+        "turn_efficiency_s": "Turn efficiency duration (s)",
+        "height": "Combine height (in)",
+        "weight": "Combine weight (lb)",
+        "hand_size": "Hand size (in)",
+        "arm_length": "Arm length (in)",
+        "wing_span": "Wingspan (in)",
+        "forty": "40-yard dash (s)",
+        "vertical": "Vertical jump (in)",
+        "broad_jump": "Broad jump (in)",
+        "three_cone": "Three-cone drill (s)",
+        "short_shuttle": "Short shuttle (s)",
+        "bench_reps": "Bench press reps",
+        "speed_score": "Speed score",
+        "burst": "Burst (vertical + broad jump)",
+        "agility_sum": "Agility sum (three-cone + shuttle)",
+        "draft_overall_pick": "Draft overall pick",
+    }
+    cox_default_features = [
+        "ke_decay_ratio", "reacceleration_burst_m_s2", "weight", "draft_overall_pick",
+    ]
+    with st.form("cox_survival_config"):
+        cox_type_selection = st.multiselect(
+            "Combine drill types", available_cox_types, default=default_cox_types,
+            help="Choose tracked agility tests and/or positional skill drills used to derive player kinematics. "
+                 "Jump results are available separately as combine covariates below, not as tracking drill types.",
+        )
+        st.caption("Vertical and broad-jump results are selectable as covariates; this tracking dataset has no jump drill type.")
+        cox_groups = sorted(df["pos_group"].dropna().unique())
+        cox_default_groups = [group for group in ["WR", "DB", "DL", "LB", "OL"] if group in cox_groups]
+        cox_position_selection = st.multiselect(
+            "Position groups", cox_groups, default=cox_default_groups,
+        )
+        control_columns = st.columns(3)
+        starter_threshold = control_columns[0].number_input(
+            "Starter event threshold (career starts)", min_value=1, max_value=100, value=10, step=1,
+            help="An event is observed when career_games_started reaches this threshold.",
+        )
+        scoring_horizon = control_columns[1].number_input(
+            "Ranking horizon (active games)", min_value=1, max_value=200, value=34, step=1,
+            help="34 active games is a rough two-season exposure checkpoint, not a contract label.",
+        )
+        selected_cox_features = st.multiselect(
+            "Continuous covariates", list(cox_feature_labels),
+            default=cox_default_features,
+            format_func=lambda column: cox_feature_labels[column],
+        )
+        run_cox = st.form_submit_button("Fit Cox model", type="primary")
+
+    if run_cox:
+        if not cox_type_selection or not cox_position_selection:
+            st.info("Select at least one drill type and position group.")
+        elif not selected_cox_features:
+            st.info("Select at least one continuous covariate.")
+        else:
+            cox_candidates = df[df["pos_group"].isin(cox_position_selection)].copy()
+            cox_ids = tuple(sorted(
+                pd.to_numeric(cox_candidates["nfl_id"], errors="coerce").dropna().astype(int).unique()
+            ))
+            cox_frames, cox_events = cached_cut_analysis(
+                ENGINE, cfg, tuple(cox_type_selection), cox_ids
+            )
+            if cox_events.empty:
+                st.info("No selected players have usable detected cut events in the chosen drill types.")
+            else:
+                kinematic_by_player = (
+                    cox_events.groupby("nfl_id", as_index=False)
+                    .agg(
+                        cut_event_count=("apex_time", "size"),
+                        ke_decay_ratio=("ke_decay_ratio", "mean"),
+                        delta_ke_j=("delta_ke_j", "mean"),
+                        angular_speed_rad_s=("angular_speed_rad_s", "mean"),
+                        peak_braking_m_s2=("peak_braking_m_s2", "mean"),
+                        reacceleration_burst_m_s2=("reacceleration_burst_m_s2", "mean"),
+                        turn_efficiency_s=("turn_efficiency_s", "mean"),
+                    )
+                )
+                cox_players = cox_candidates[
+                    ["nfl_id", "display_name", "position", "pos_group", "height", "weight", "hand_size",
+                     "arm_length", "wing_span", "forty", "vertical", "broad_jump", "three_cone",
+                     "short_shuttle", "bench_reps", "speed_score", "burst", "agility_sum",
+                     "draft_overall_pick", "career_games_active", "career_games_started"]
+                ].drop_duplicates("nfl_id")
+                model_data = cox_players.merge(kinematic_by_player, on="nfl_id", how="inner")
+                model_data["duration"] = pd.to_numeric(model_data["career_games_active"], errors="coerce")
+                career_starts = pd.to_numeric(model_data["career_games_started"], errors="coerce")
+                model_data["event"] = np.where(
+                    career_starts.notna(), career_starts.ge(starter_threshold).astype(float), np.nan
+                )
+                model_data[selected_cox_features] = model_data[selected_cox_features].apply(
+                    pd.to_numeric, errors="coerce"
+                )
+                model_data = model_data.replace([np.inf, -np.inf], np.nan).dropna(
+                    subset=["duration", "event"] + selected_cox_features
+                )
+                model_data = model_data[model_data["duration"] > 0].reset_index(drop=True)
+                model_data["event"] = model_data["event"].astype(int)
+                event_count = int(model_data["event"].sum())
+                non_event_count = len(model_data) - event_count
+                if len(model_data) < max(20, 5 * len(selected_cox_features)) or min(event_count, non_event_count) < 5:
+                    st.info(
+                        f"Insufficient complete cases for a stable Cox fit: n={len(model_data)}, "
+                        f"events={event_count}, non-events={non_event_count}. Need at least 5 in each group "
+                        "and 5 observations per covariate."
+                    )
+                else:
+                    try:
+                        feature_matrix = StandardScaler().fit_transform(model_data[selected_cox_features])
+                        cox_fit = sm_hr.PHReg(
+                            model_data["duration"].to_numpy(dtype=float),
+                            feature_matrix,
+                            status=model_data["event"].to_numpy(dtype=int),
+                            ties="efron",
+                        ).fit(disp=0)
+                        if not np.isfinite(cox_fit.params).all():
+                            raise ValueError("Cox coefficients were not finite; check covariate collinearity.")
+
+                        linear_risk = feature_matrix @ cox_fit.params
+                        c_index = nd.cox_concordance_index(
+                            model_data["duration"], model_data["event"], linear_risk
+                        )
+                        standard_errors = np.asarray(cox_fit.bse, dtype=float)
+                        coefficients = np.asarray(cox_fit.params, dtype=float)
+                        coefficient_table = pd.DataFrame({
+                            "covariate": [cox_feature_labels[column] for column in selected_cox_features],
+                            "hazard_ratio_per_sd": np.exp(coefficients),
+                            "ci_95_low": np.exp(coefficients - 1.96 * standard_errors),
+                            "ci_95_high": np.exp(coefficients + 1.96 * standard_errors),
+                            "p_value": cox_fit.pvalues,
+                        }).sort_values("p_value")
+
+                        baseline_time, baseline_cumhaz, _ = cox_fit.baseline_cumulative_hazard[0]
+                        if len(baseline_time) == 0:
+                            raise ValueError("The fitted model did not produce a baseline hazard.")
+                        baseline_at_horizon = float(np.interp(
+                            scoring_horizon, baseline_time, baseline_cumhaz,
+                            left=0.0, right=baseline_cumhaz[-1],
+                        ))
+                        milestone_probability = 1 - np.exp(
+                            -baseline_at_horizon * np.exp(np.clip(linear_risk, -30, 30))
+                        )
+                        model_data["predicted_milestone_probability"] = milestone_probability
+
+                        metric_rows = []
+                        for checkpoint in [17, 34, 51]:
+                            baseline_at_checkpoint = float(np.interp(
+                                checkpoint, baseline_time, baseline_cumhaz,
+                                left=0.0, right=baseline_cumhaz[-1],
+                            ))
+                            event_probability = 1 - np.exp(
+                                -baseline_at_checkpoint * np.exp(np.clip(linear_risk, -30, 30))
+                            )
+                            metric_rows.append(nd.cox_checkpoint_metrics(
+                                model_data["duration"], model_data["event"],
+                                event_probability, checkpoint,
+                            ))
+                        metrics_frame = pd.DataFrame(metric_rows)
+
+                        metric_cols = st.columns(4)
+                        metric_cols[0].metric("Players", f"{len(model_data):,}")
+                        metric_cols[1].metric("Starter events", f"{event_count:,}")
+                        metric_cols[2].metric("Harrell C-index", f"{c_index:.3f}")
+                        metric_cols[3].metric(
+                            f"Milestone probability at {int(scoring_horizon)} games",
+                            f"{model_data['predicted_milestone_probability'].mean():.1%}",
+                        )
+
+                        st.subheader("Covariate effects")
+                        st.caption("Hazard ratios are per one standard deviation increase in each selected covariate.")
+                        st.dataframe(coefficient_table.round(4), hide_index=True, width="stretch")
+
+                        st.subheader("Milestone-free survival by modeled risk")
+                        model_data["risk_tertile"] = pd.qcut(
+                            pd.Series(linear_risk).rank(method="first"),
+                            q=3, labels=["Lower event hazard", "Middle event hazard", "Higher event hazard"],
+                        ).astype(str)
+                        survival_fig = go.Figure()
+                        for risk_group in ["Lower event hazard", "Middle event hazard", "Higher event hazard"]:
+                            group = model_data[model_data["risk_tertile"] == risk_group]
+                            if group.empty:
+                                continue
+                            survival = SurvfuncRight(group["duration"], group["event"])
+                            survival_fig.add_trace(go.Scatter(
+                                x=survival.surv_times,
+                                y=survival.surv_prob,
+                                mode="lines",
+                                line_shape="hv",
+                                name=risk_group,
+                            ))
+                        survival_fig.update_layout(
+                            xaxis_title="Career games active",
+                            yaxis_title=f"Probability not yet reaching {int(starter_threshold)} career starts",
+                            yaxis=dict(range=[0, 1.02]),
+                            legend_title="Cox risk group",
+                        )
+                        st.plotly_chart(survival_fig, width="stretch")
+
+                        st.subheader("Checkpoint discrimination")
+                        st.caption(
+                            "Available-case estimates: players censored before a checkpoint are excluded. "
+                            "These in-sample AUC/Brier values are exploratory and are not IPCW-adjusted."
+                        )
+                        st.dataframe(
+                            metrics_frame.rename(columns={
+                                "checkpoint": "active_games",
+                                "n_known": "known_status_n",
+                                "n_events": "milestone_events_by_checkpoint",
+                                "auc": "time_dependent_auc",
+                                "brier": "brier_score",
+                            }).round(4),
+                            hide_index=True,
+                            width="stretch",
+                        )
+                        st.subheader("Candidate ranking")
+                        st.caption(
+                            f"Sorted by modeled probability of reaching the selected starter milestone by "
+                            f"{int(scoring_horizon)} active games; this is not a second-contract probability."
+                        )
+                        ranking_cols = [
+                            "display_name", "position", "cut_event_count", "predicted_milestone_probability",
+                            "career_games_active", "career_games_started", "draft_overall_pick",
+                        ]
+                        st.dataframe(
+                            model_data.sort_values("predicted_milestone_probability", ascending=False)[ranking_cols]
+                            .rename(columns={"predicted_milestone_probability": "milestone_probability"})
+                            .round(3),
+                            hide_index=True,
+                            width="stretch",
+                        )
+                    except (ValueError, np.linalg.LinAlgError, FloatingPointError) as error:
+                        st.error(f"Cox model could not be fit: {error}")
 
 # ---- Jerk and spectrum insights ------------------------------------------ #
 with tab_insights:

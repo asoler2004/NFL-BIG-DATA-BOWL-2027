@@ -745,6 +745,66 @@ def cut_track_signals(frames: pd.DataFrame) -> pd.DataFrame:
     return track
 
 
+def cox_concordance_index(duration, event, risk_score) -> float:
+    """Harrell's C-index; higher risk should correspond to an earlier event."""
+    duration = np.asarray(duration, dtype=float)
+    event = np.asarray(event, dtype=bool)
+    risk_score = np.asarray(risk_score, dtype=float)
+    valid = np.isfinite(duration) & np.isfinite(risk_score)
+    duration, event, risk_score = duration[valid], event[valid], risk_score[valid]
+    concordant = 0.0
+    comparable = 0
+    for left in range(len(duration)):
+        for right in range(left + 1, len(duration)):
+            if duration[left] == duration[right]:
+                continue
+            if duration[left] < duration[right] and event[left]:
+                early, late = left, right
+            elif duration[right] < duration[left] and event[right]:
+                early, late = right, left
+            else:
+                continue
+            comparable += 1
+            if risk_score[early] > risk_score[late]:
+                concordant += 1
+            elif risk_score[early] == risk_score[late]:
+                concordant += 0.5
+    return concordant / comparable if comparable else 0.5
+
+
+def cox_checkpoint_metrics(duration, event, predicted_event_probability, checkpoint: float) -> dict:
+    """Available-case cumulative/dynamic AUC and Brier score at one time point.
+
+    Censored observations before the checkpoint are excluded because their
+    event status at the checkpoint is unknown; these are exploratory metrics,
+    not inverse-probability-of-censoring weighted estimates.
+    """
+    duration = np.asarray(duration, dtype=float)
+    event = np.asarray(event, dtype=bool)
+    predicted = np.asarray(predicted_event_probability, dtype=float)
+    valid = np.isfinite(duration) & np.isfinite(predicted)
+    cases = valid & event & (duration <= checkpoint)
+    controls = valid & (duration > checkpoint)
+    known = cases | controls
+    labels = cases[known].astype(int)
+    predictions = predicted[known]
+    auc = np.nan
+    if labels.any() and (~labels.astype(bool)).any():
+        ranks = stats.rankdata(predictions)
+        positive_count = int(labels.sum())
+        negative_count = len(labels) - positive_count
+        auc = float((ranks[labels == 1].sum() - positive_count * (positive_count + 1) / 2)
+                    / (positive_count * negative_count))
+    brier = float(np.mean((labels - predictions) ** 2)) if len(labels) else np.nan
+    return {
+        "checkpoint": float(checkpoint),
+        "n_known": int(len(labels)),
+        "n_events": int(labels.sum()),
+        "auc": auc,
+        "brier": brier,
+    }
+
+
 def prepare_game_tracking_frames(df: pd.DataFrame) -> pd.DataFrame:
     """Clean in-game tracking rows for a single player or a small group of players."""
     if df.empty:

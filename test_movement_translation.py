@@ -208,6 +208,20 @@ class MovementTranslationMetricTests(unittest.TestCase):
         self.assertGreater(event["reacceleration_burst_m_s2"], 0)
         self.assertGreater(event["turn_efficiency_s"], 0)
 
+    def test_cox_metrics_rank_early_events_and_score_checkpoints(self):
+        concordance = nd.cox_concordance_index(
+            [1, 2, 3], [1, 1, 1], [3, 2, 1]
+        )
+        checkpoint = nd.cox_checkpoint_metrics(
+            [1, 2, 4, 5], [1, 1, 0, 1], [0.8, 0.7, 0.2, 0.3], 3
+        )
+
+        self.assertEqual(concordance, 1.0)
+        self.assertEqual(checkpoint["n_known"], 4)
+        self.assertEqual(checkpoint["n_events"], 2)
+        self.assertEqual(checkpoint["auc"], 1.0)
+        self.assertAlmostEqual(checkpoint["brier"], 0.065)
+
 
 if __name__ == "__main__":
     unittest.main()
