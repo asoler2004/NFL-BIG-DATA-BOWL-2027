@@ -159,6 +159,357 @@ def load_master(engine) -> pd.DataFrame:
     return prepare_master(df)
 
 
+def load_participation_weeks(engine) -> pd.DataFrame:
+    """Return distinct player participation weeks from regular and postseason games."""
+    sql = text(
+        """
+        SELECT DISTINCT pp.nfl_id, g.season, g.season_type, g.week
+        FROM player_play AS pp
+        JOIN games AS g ON g.game_id = pp.game_id
+        WHERE g.season_type IN ('REG', 'POST')
+          AND pp.nfl_id IS NOT NULL
+        ORDER BY pp.nfl_id, g.season, g.season_type, g.week
+        """
+    )
+    with engine.connect() as conn:
+        return pd.read_sql(sql, conn)
+
+
+def summarize_participation(
+    participation_weeks: pd.DataFrame, observation_end_season: int | None = None
+) -> pd.DataFrame:
+    """Build player-level time-to-last-participation outcomes from observed game weeks.
+
+    The time axis uses 22 week slots per season, with postseason weeks after the
+    regular season. Players last observed before the final covered season are
+    events; players observed in that season are right-censored.
+    """
+    columns = [
+        "nfl_id", "first_season", "first_season_type", "first_week",
+        "last_season", "last_season_type", "last_week",
+        "active_seasons", "active_weeks", "participation_history", "duration_weeks", "event",
+    ]
+    if participation_weeks.empty:
+        return pd.DataFrame(columns=columns)
+
+    data = participation_weeks[["nfl_id", "season", "season_type", "week"]].copy()
+    data["season"] = pd.to_numeric(data["season"], errors="coerce")
+    data["week"] = pd.to_numeric(data["week"], errors="coerce")
+    data = data.dropna(subset=["nfl_id", "season", "week"])
+    if data.empty:
+        return pd.DataFrame(columns=columns)
+    data["season"] = data["season"].astype(int)
+    data["week"] = data["week"].astype(int)
+    data["season_type"] = data["season_type"].fillna("REG").astype(str).str.upper()
+    if observation_end_season is None:
+        observation_end_season = int(data["season"].max())
+    postseason = data["season_type"].eq("POST")
+    data["time_index"] = (
+        (data["season"] - int(data["season"].min())) * 22
+        + data["week"]
+        + postseason.astype(int) * 18
+    )
+    data = data.drop_duplicates(["nfl_id", "season", "season_type", "week"])
+
+    rows = []
+    for nfl_id, group in data.groupby("nfl_id", sort=False):
+        group = group.sort_values(["time_index", "season", "week"])
+        first = group.iloc[0]
+        last = group.iloc[-1]
+        history = group.groupby(["season", "season_type"], sort=False)["week"].apply(
+            lambda weeks: ",".join(str(int(week)) for week in sorted(weeks.unique()))
+        )
+        rows.append({
+            "nfl_id": nfl_id,
+            "first_season": int(first["season"]),
+            "first_season_type": first["season_type"],
+            "first_week": int(first["week"]),
+            "last_season": int(last["season"]),
+            "last_season_type": last["season_type"],
+            "last_week": int(last["week"]),
+            "active_seasons": int(group["season"].nunique()),
+            "active_weeks": int(len(group)),
+            "participation_history": "; ".join(
+                f"{int(season)} {season_type}: {weeks}"
+                for (season, season_type), weeks in history.items()
+            ),
+            "duration_weeks": max(1, int(last["time_index"] - first["time_index"] + 1)),
+            "event": int(last["season"] < int(observation_end_season)),
+        })
+    return pd.DataFrame(rows, columns=columns)
+
+
+def load_team_game_counts(engine) -> pd.DataFrame:
+    """Return team-schedule games attributable to each player's drafted-team history."""
+    sql = text(
+        """
+        WITH player_team_seasons AS (
+            SELECT DISTINCT p.nfl_id, p.draft_year, pp.team_abbr,
+                            g.season
+            FROM players AS p
+            JOIN player_play AS pp ON pp.nfl_id = p.nfl_id
+            JOIN games AS g ON g.game_id = pp.game_id
+            WHERE pp.team_abbr IS NOT NULL
+        )
+        SELECT DISTINCT pts.nfl_id, pts.draft_year, pts.team_abbr,
+               g.season, g.season_type, g.week, g.game_id
+        FROM player_team_seasons AS pts
+        JOIN games AS g
+          ON g.season >= pts.draft_year
+         AND g.season = pts.season
+         AND (g.home_team_abbr = pts.team_abbr OR g.visitor_team_abbr = pts.team_abbr)
+        ORDER BY pts.nfl_id, g.season, g.week, g.game_id
+        """
+    )
+    with engine.connect() as conn:
+        return pd.read_sql(sql, conn)
+
+
+def team_game_duration(
+    nfl_id: int,
+    end_season: int,
+    end_week: int,
+    draft_year: int,
+    team_games: pd.DataFrame,
+    end_season_type: str = "REG",
+) -> int:
+    """Count distinct team games observed from draft through a player's end point."""
+    if pd.isna(nfl_id) or pd.isna(end_season) or pd.isna(end_week) or pd.isna(draft_year):
+        return 0
+    data = team_games.copy()
+    data = data[pd.to_numeric(data["nfl_id"], errors="coerce") == int(nfl_id)].copy()
+    if data.empty:
+        return 0
+    data["season"] = pd.to_numeric(data["season"], errors="coerce")
+    data["week"] = pd.to_numeric(data["week"], errors="coerce")
+    data["season_type"] = data["season_type"].fillna("REG").astype(str).str.upper()
+    data = data.dropna(subset=["season", "week", "game_id"])
+    end_index = (
+        (int(end_season) - int(draft_year)) * 22
+        + int(end_week)
+        + (18 if str(end_season_type).upper() == "POST" else 0)
+    )
+    data["time_index"] = (
+        (data["season"] - int(draft_year)) * 22
+        + data["week"]
+        + data["season_type"].eq("POST").astype(int) * 18
+    )
+    data = data[
+        (data["season"] >= int(draft_year))
+        & (data["time_index"] <= end_index)
+    ]
+    return int(data["game_id"].nunique())
+
+
+def load_game_tracking_plays(engine) -> pd.DataFrame:
+    """Return one player/game/play row with its ball-snap marker and season week."""
+    sql = text(
+        """
+        WITH tracking AS (
+            SELECT game_id, play_id, nfl_id, event FROM game_tracking_2023
+            UNION ALL
+            SELECT game_id, play_id, nfl_id, event FROM game_tracking_2024
+            UNION ALL
+            SELECT game_id, play_id, nfl_id, event FROM game_tracking_2025
+        )
+        SELECT t.nfl_id, t.game_id, t.play_id, g.season, g.season_type, g.week,
+               BOOL_OR(LOWER(TRIM(COALESCE(t.event, ''))) = 'ball_snap') AS has_ball_snap
+        FROM tracking AS t
+        JOIN games AS g ON g.game_id = t.game_id
+        WHERE t.nfl_id IS NOT NULL
+          AND g.season_type IN ('REG', 'POST')
+        GROUP BY t.nfl_id, t.game_id, t.play_id, g.season, g.season_type, g.week
+        ORDER BY t.nfl_id, g.season, g.season_type, g.week, t.game_id, t.play_id
+        """
+    )
+    with engine.connect() as conn:
+        return pd.read_sql(sql, conn)
+
+
+def summarize_tracked_snap_milestones(game_plays: pd.DataFrame, threshold: int) -> pd.DataFrame:
+    """Build time-to-threshold outcomes from observed ball_snap markers per player track."""
+    if threshold < 1:
+        raise ValueError("threshold must be at least 1")
+    columns = [
+        "nfl_id", "first_season", "first_season_type", "first_week", "last_season",
+        "last_season_type", "last_week", "event_season", "event_season_type", "event_week",
+        "tracked_plays", "tracked_snap_events", "participation_history", "duration_weeks", "event",
+    ]
+    if game_plays.empty:
+        return pd.DataFrame(columns=columns)
+
+    data = game_plays.copy()
+    data["season"] = pd.to_numeric(data["season"], errors="coerce")
+    data["week"] = pd.to_numeric(data["week"], errors="coerce")
+    data = data.dropna(subset=["nfl_id", "season", "week"])
+    if data.empty:
+        return pd.DataFrame(columns=columns)
+    data["season"] = data["season"].astype(int)
+    data["week"] = data["week"].astype(int)
+    data["season_type"] = data["season_type"].fillna("REG").astype(str).str.upper()
+    data["has_ball_snap"] = data["has_ball_snap"].fillna(False).astype(bool)
+    data = data.drop_duplicates(["nfl_id", "game_id", "play_id"])
+    data["season_type_order"] = data["season_type"].eq("POST").astype(int)
+    data["time_index"] = (
+        (data["season"] - int(data["season"].min())) * 22
+        + data["week"]
+        + data["season_type"].eq("POST").astype(int) * 18
+    )
+
+    rows = []
+    for nfl_id, group in data.groupby("nfl_id", sort=False):
+        group = group.sort_values(["time_index", "game_id", "play_id"])
+        first = group.iloc[0]
+        last = group.iloc[-1]
+        cumulative_snaps = group["has_ball_snap"].astype(int).cumsum()
+        reached = group.loc[cumulative_snaps >= threshold]
+        event = not reached.empty
+        end = reached.iloc[0] if event else last
+        history = group.groupby(["season", "season_type"], sort=False)["week"].apply(
+            lambda weeks: ",".join(str(int(week)) for week in sorted(weeks.unique()))
+        )
+        rows.append({
+            "nfl_id": nfl_id,
+            "first_season": int(first["season"]),
+            "first_season_type": first["season_type"],
+            "first_week": int(first["week"]),
+            "last_season": int(last["season"]),
+            "last_season_type": last["season_type"],
+            "last_week": int(last["week"]),
+            "event_season": int(end["season"]) if event else np.nan,
+            "event_season_type": end["season_type"] if event else None,
+            "event_week": int(end["week"]) if event else np.nan,
+            "tracked_plays": int(len(group)),
+            "tracked_snap_events": int(group["has_ball_snap"].sum()),
+            "participation_history": "; ".join(
+                f"{int(season)} {season_type}: {weeks}"
+                for (season, season_type), weeks in history.items()
+            ),
+            "duration_weeks": max(1, int(end["time_index"] - first["time_index"] + 1)),
+            "event": int(event),
+        })
+    return pd.DataFrame(rows, columns=columns)
+
+
+def tracked_snap_recurrent_intervals(
+    game_plays: pd.DataFrame,
+    team_games: pd.DataFrame,
+    draft_years: dict,
+    k: int,
+) -> tuple[pd.DataFrame, int, int]:
+    """Build Andersen-Gill intervals for every successive k-band of tracked snaps.
+
+    The bin width is n = ceil(max player snap count / k). Event times are
+    fractional team-game positions within each tracked game so multiple
+    thresholds in one game remain strictly ordered.
+    """
+    if k < 1:
+        raise ValueError("k must be at least 1")
+    columns = ["nfl_id", "start", "stop", "event", "snap_threshold", "game_id"]
+    if game_plays.empty:
+        return pd.DataFrame(columns=columns), 1, 0
+
+    data = game_plays.copy()
+    data["season"] = pd.to_numeric(data["season"], errors="coerce")
+    data["week"] = pd.to_numeric(data["week"], errors="coerce")
+    data["play_id"] = pd.to_numeric(data["play_id"], errors="coerce")
+    data = data.dropna(subset=["nfl_id", "game_id", "season", "week", "play_id"])
+    if data.empty:
+        return pd.DataFrame(columns=columns), 1, 0
+    data["season"] = data["season"].astype(int)
+    data["week"] = data["week"].astype(int)
+    data["play_id"] = data["play_id"].astype(int)
+    data["season_type"] = data["season_type"].fillna("REG").astype(str).str.upper()
+    data["has_ball_snap"] = data["has_ball_snap"].fillna(False).astype(bool)
+    data = data.drop_duplicates(["nfl_id", "game_id", "play_id"])
+
+    data["season_type_order"] = data["season_type"].eq("POST").astype(int)
+    snap_counts = data.groupby("nfl_id")["has_ball_snap"].sum()
+    max_snaps = int(snap_counts.max()) if not snap_counts.empty else 0
+    snap_width = max(1, int(np.ceil(max_snaps / k)))
+    thresholds = sorted({
+        int(np.ceil(max_snaps * band / k))
+        for band in range(1, k + 1)
+    }) if max_snaps else []
+    schedule = team_games.copy()
+    if not schedule.empty:
+        schedule["season"] = pd.to_numeric(schedule["season"], errors="coerce")
+        schedule["week"] = pd.to_numeric(schedule["week"], errors="coerce")
+        schedule["season_type"] = schedule["season_type"].fillna("REG").astype(str).str.upper()
+
+    rows = []
+    for nfl_id, group in data.groupby("nfl_id", sort=False):
+        draft_year = int(draft_years.get(nfl_id, draft_years.get(int(nfl_id), group["season"].min())))
+        group = group[group["season"] >= draft_year].copy()
+        if group.empty:
+            continue
+        group = group.sort_values(["season", "season_type_order", "week", "game_id", "play_id"])
+        player_schedule = schedule[schedule["nfl_id"].astype(str) == str(nfl_id)].copy() if not schedule.empty else schedule
+        if not player_schedule.empty:
+            player_schedule = player_schedule[
+                (player_schedule["season"] >= draft_year) & player_schedule["game_id"].notna()
+            ].drop_duplicates("game_id")
+            player_schedule["season_type_order"] = player_schedule["season_type"].eq("POST").astype(int)
+            player_schedule = player_schedule.sort_values(
+                ["season", "season_type_order", "week", "game_id"]
+            )
+            schedule_order = {
+                game_id: index + 1
+                for index, game_id in enumerate(player_schedule["game_id"].tolist())
+            }
+        else:
+            schedule_order = {}
+        observed_games = group[["game_id", "season", "week", "season_type"]].drop_duplicates("game_id")
+        if not schedule_order:
+            observed_games["season_type_order"] = observed_games["season_type"].eq("POST").astype(int)
+            observed_games = observed_games.sort_values(
+                ["season", "season_type_order", "week", "game_id"]
+            )
+            schedule_order = {game_id: index + 1 for index, game_id in enumerate(observed_games["game_id"])}
+
+        group["game_order"] = group["game_id"].map(schedule_order)
+        group = group.dropna(subset=["game_order"])
+        group["play_order"] = group.groupby("game_id").cumcount() + 1
+        plays_per_game = group.groupby("game_id")["play_id"].transform("size")
+        group["time"] = group["game_order"] - 1 + group["play_order"] / (plays_per_game + 1)
+        group["cumulative_snaps"] = group["has_ball_snap"].astype(int).cumsum()
+        if group.empty:
+            continue
+
+        previous_time = 0.0
+        for threshold in thresholds:
+            crossing = group[group["cumulative_snaps"] >= threshold]
+            if crossing.empty:
+                continue
+            row = crossing.iloc[0]
+            stop = float(row["time"])
+            if stop <= previous_time:
+                continue
+            rows.append({
+                "nfl_id": nfl_id,
+                "start": previous_time,
+                "stop": stop,
+                "event": 1,
+                "snap_threshold": threshold,
+                "game_id": row["game_id"],
+            })
+            previous_time = stop
+
+        last = group.iloc[-1]
+        final_time = float(last["time"])
+        if final_time > previous_time:
+            rows.append({
+                "nfl_id": nfl_id,
+                "start": previous_time,
+                "stop": final_time,
+                "event": 0,
+                "snap_threshold": np.nan,
+                "game_id": last["game_id"],
+            })
+
+    return pd.DataFrame(rows, columns=columns), snap_width, max_snaps
+
+
 def prepare_master(df: pd.DataFrame) -> pd.DataFrame:
     """Coerce types and add derived combine / draft columns."""
     df = df.copy()
@@ -268,6 +619,37 @@ def add_career_metrics(df: pd.DataFrame, last_season: int = 2025) -> pd.DataFram
     df["all_pro_any"] = df[["ap_all_pro_1st_team", "ap_all_pro_2nd_team"]].sum(axis=1, min_count=1)
     df["all_pro_pts"] = 2 * df["ap_all_pro_1st_team"].fillna(0) + df["ap_all_pro_2nd_team"].fillna(0)
     return df
+
+
+def add_position_z_scores(df: pd.DataFrame, columns: list[str]) -> pd.DataFrame:
+    """Add within-position z-scores while preserving missing source measurements."""
+    out = df.copy()
+    if "position" not in out.columns:
+        return out
+    for column in columns:
+        if column not in out.columns:
+            continue
+        values = pd.to_numeric(out[column], errors="coerce")
+        grouped = values.groupby(out["position"], dropna=False)
+        means = grouped.transform("mean")
+        stds = grouped.transform(lambda group: group.std(ddof=0))
+        z_score = (values - means) / stds.where(stds > 0)
+        out[f"{column}_z"] = z_score.where(stds > 0, 0).where(values.notna())
+    return out
+
+
+def add_size_explosiveness_features(df: pd.DataFrame) -> pd.DataFrame:
+    """Add SI-unit mass × speed and mass × acceleration scouting proxies."""
+    out = df.copy()
+    if {"weight", "trk40_vmax"}.issubset(out.columns):
+        mass_kg = pd.to_numeric(out["weight"], errors="coerce") * 0.45359237
+        speed_m_s = pd.to_numeric(out["trk40_vmax"], errors="coerce") * 0.9144
+        out["peak_momentum"] = mass_kg * speed_m_s
+    if {"weight", "trk40_amax"}.issubset(out.columns):
+        mass_kg = pd.to_numeric(out["weight"], errors="coerce") * 0.45359237
+        acceleration_m_s2 = pd.to_numeric(out["trk40_amax"], errors="coerce") * 0.9144
+        out["peak_force_proxy_n"] = mass_kg * acceleration_m_s2
+    return out
 
 
 def success_index(df: pd.DataFrame, metrics: list[str]) -> pd.Series:
@@ -745,17 +1127,42 @@ def cut_track_signals(frames: pd.DataFrame) -> pd.DataFrame:
     return track
 
 
-def cox_concordance_index(duration, event, risk_score) -> float:
-    """Harrell's C-index; higher risk should correspond to an earlier event."""
+def cox_player_index(nfl_id) -> str:
+    """Build the unique lifelines fit-frame index for a player."""
+    return f"player_{int(nfl_id)}"
+
+
+def build_cox_fit_frame(covariates: pd.DataFrame, duration, event, strata) -> pd.DataFrame:
+    """Add Cox outcomes positionally so Series indexes cannot introduce NaNs."""
+    if len(covariates) != len(duration) or len(covariates) != len(event) or len(covariates) != len(strata):
+        raise ValueError("Covariates and Cox outcome arrays must have the same length")
+    out = covariates.copy()
+    out["T"] = np.asarray(duration, dtype=float)
+    out["event"] = np.asarray(event, dtype=int)
+    out["pos_group"] = np.asarray(strata, dtype=str)
+    return out.replace([np.inf, -np.inf], np.nan).dropna(
+        subset=["T", "event", "pos_group"] + [c for c in covariates.columns]
+    )
+
+
+def cox_concordance_index(duration, event, risk_score, strata=None) -> float:
+    """Harrell's C-index; optionally compare only observations in the same stratum."""
     duration = np.asarray(duration, dtype=float)
     event = np.asarray(event, dtype=bool)
     risk_score = np.asarray(risk_score, dtype=float)
     valid = np.isfinite(duration) & np.isfinite(risk_score)
+    if strata is not None:
+        strata = np.asarray(strata)
+        valid &= pd.notna(strata)
     duration, event, risk_score = duration[valid], event[valid], risk_score[valid]
+    if strata is not None:
+        strata = strata[valid]
     concordant = 0.0
     comparable = 0
     for left in range(len(duration)):
         for right in range(left + 1, len(duration)):
+            if strata is not None and strata[left] != strata[right]:
+                continue
             if duration[left] == duration[right]:
                 continue
             if duration[left] < duration[right] and event[left]:

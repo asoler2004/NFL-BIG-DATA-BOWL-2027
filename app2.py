@@ -6,13 +6,20 @@ from __future__ import annotations
 
 import json
 import os
+import pickle
 import uuid
+import warnings
 
 import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
+try:
+    from lifelines import CoxPHFitter, CoxTimeVaryingFitter
+except ImportError:
+    CoxPHFitter = None
+    CoxTimeVaryingFitter = None
 import statsmodels.duration.hazard_regression as sm_hr
 from statsmodels.duration.survfunc import SurvfuncRight
 from sklearn.linear_model import LogisticRegression
@@ -22,6 +29,12 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 import nfl_data as nd
+
+warnings.filterwarnings(
+    "ignore",
+    message="DataFrame Index is not unique, defaulting to incrementing index instead.",
+    category=UserWarning,
+)
 
 st.set_page_config(page_title="NFL Combine ↔ Career Lab", page_icon="🏈", layout="wide")
 
@@ -93,6 +106,21 @@ def cached_forty(_engine, cfg):
 @st.cache_data(show_spinner="Summarising 2023–2025 game tracking…", ttl=3600)
 def cached_game_tracking(_engine, cfg):
     return nd.load_game_tracking_summary(_engine)
+
+
+@st.cache_data(show_spinner="Loading player participation weeks…", ttl=3600)
+def cached_participation_weeks(_engine, cfg):
+    return nd.load_participation_weeks(_engine)
+
+
+@st.cache_data(show_spinner="Loading tracked game plays…", ttl=3600)
+def cached_game_tracking_plays(_engine, cfg):
+    return nd.load_game_tracking_plays(_engine)
+
+
+@st.cache_data(show_spinner="Loading team game schedules…", ttl=3600)
+def cached_team_game_counts(_engine, cfg):
+    return nd.load_team_game_counts(_engine)
 
 
 @st.cache_data(show_spinner="Loading selected combine tracking frames…", ttl=3600)
@@ -171,6 +199,13 @@ drill_wide = nd.pivot_drills(trk_summary, drills)
 if len(drill_wide.columns) > 1:
     master = master.merge(drill_wide, on="nfl_id", how="left")
 DRILL_COLS = [c for c in master.columns if c.startswith("drill_")]
+COX_Z_SOURCES = list(dict.fromkeys(["weight"] + nd.TRACK40 + DRILL_COLS))
+master = nd.add_position_z_scores(master, COX_Z_SOURCES)
+master = nd.add_size_explosiveness_features(master)
+COX_DERIVED_FEATURES = [f"{column}_z" for column in COX_Z_SOURCES if f"{column}_z" in master.columns]
+COX_DERIVED_FEATURES += [
+    column for column in ["peak_momentum", "peak_force_proxy_n"] if column in master.columns
+]
 
 with st.sidebar:
     st.subheader("Filters")
@@ -500,10 +535,10 @@ st.session_state.setdefault("panels", [])
 # Tabs
 # --------------------------------------------------------------------------- #
 
-tab_dash, tab_rel, tab_corr, tab_cohort, tab_model, tab_profile, tab_trk, tab_cut, tab_cox, tab_insights, tab_sql, tab_data = st.tabs(
+tab_dash, tab_rel, tab_corr, tab_cohort, tab_model, tab_profile, tab_trk, tab_cut, tab_cox, tab_participation, tab_insights, tab_sql, tab_data = st.tabs(
     ["📊 Dashboard builder", "🔗 Relationship finder", "🧩 Correlation matrix", "🎯 Cohorts",
     "🤖 Model & hidden gems", "👤 Player profile", "🏃 Tracking viewer", "📐 Cut mechanics", "⌛ Cox survival",
-     "📈 Jerk & spectrum",
+    "🏈 Participation survival", "📈 Jerk & spectrum",
      "🧮 SQL console", "🗂 Data"]
 )
 
@@ -1267,8 +1302,8 @@ with tab_cut:
                     })
                     st.dataframe(coefficient_table.round(3), hide_index=True, width="stretch")
 
-# ---- Cox survival analysis ------------------------------------------------ #
-with tab_cox:
+# ---- Legacy Cox survival implementation (retained for reference) --------- #
+if False:
     st.subheader("Cox model for starter-milestone trajectory")
     st.warning(
         "The database contains career totals, not roster-exit dates, weekly status, starter-loss events, or contract outcomes. "
@@ -1524,6 +1559,1296 @@ with tab_cox:
                         )
                     except (ValueError, np.linalg.LinAlgError, FloatingPointError) as error:
                         st.error(f"Cox model could not be fit: {error}")
+
+def render_cox_effect_plot(summary: pd.DataFrame, key: str):
+    plot_data = summary.dropna(subset=["hazard_ratio", "hr_low", "hr_high"]).copy()
+    plot_data = plot_data[plot_data["hazard_ratio"].gt(0)]
+    if plot_data.empty:
+        return
+    figure = go.Figure(go.Scatter(
+        x=plot_data["hazard_ratio"],
+        y=plot_data["covariate"],
+        mode="markers",
+        error_x=dict(
+            type="data",
+            symmetric=False,
+            array=(plot_data["hr_high"] - plot_data["hazard_ratio"]).clip(lower=0),
+            arrayminus=(plot_data["hazard_ratio"] - plot_data["hr_low"]).clip(lower=0),
+            thickness=1.5,
+            width=3,
+        ),
+        marker=dict(size=9, color="#247BA0"),
+        hovertemplate="%{y}<br>HR=%{x:.3f}<extra></extra>",
+    ))
+    figure.add_vline(x=1, line_dash="dash", line_color="#777777")
+    figure.update_layout(
+        title="Hazard ratios with 95% confidence intervals",
+        xaxis_title="Hazard ratio (log scale)",
+        yaxis_title="",
+        xaxis_type="log",
+        height=max(320, 36 * len(plot_data)),
+        margin=dict(l=20, r=20, t=55, b=35),
+    )
+    st.plotly_chart(figure, width="stretch", key=key)
+
+
+# ---- Lifelines Cox survival analysis -------------------------------------- #
+def render_lifelines_cox_tab():
+    st.subheader("Stratified lifelines Cox survival analysis")
+    st.warning(
+        "Career-total milestone events do not have observed crossing dates. They use career games active "
+        "as a proxy duration. Participation dropout and tracked ball-snap milestones use observed 2023-2025 tracking dates."
+    )
+
+    cox_feature_labels = {
+        "height": "Combine height (in)", "weight": "Combine weight (lb)",
+        "hand_size": "Hand size (in)", "arm_length": "Arm length (in)",
+        "wing_span": "Wingspan (in)", "ten_yd_split": "10-yard split (s)",
+        "forty": "40-yard dash (s)", "vertical": "Vertical jump (in)",
+        "broad_jump": "Broad jump (in)", "three_cone": "Three-cone (s)",
+        "short_shuttle": "Short shuttle (s)", "bench_reps": "Bench reps",
+        "speed_score": "Speed score", "burst": "Burst", "agility_sum": "Agility sum",
+    }
+    cox_feature_labels.update({
+        column: column.replace("trk40_", "40 tracking: ").replace("_", " ").title()
+        for column in nd.TRACK40
+    })
+    cox_feature_labels.update({
+        column: column.replace("drill_", "Drill: ").replace("__", " - ").replace("_", " ").title()
+        for column in DRILL_COLS
+    })
+    cox_feature_labels.update({
+        f"{column}_z": f"{cox_feature_labels.get(column, column)} (within-position z-score)"
+        for column in COX_Z_SOURCES
+        if f"{column}_z" in df.columns
+    })
+    cox_feature_labels.update({
+        "peak_momentum": "Peak momentum (kg·m/s)",
+        "peak_force_proxy_n": "Peak force proxy (N)",
+    })
+
+    event_choice = st.selectbox(
+        "Event definition",
+        [
+            "Reaching M career games started",
+            "Reaching N career snaps",
+            "NFL participation dropout",
+            "Reaching N tracked ball snaps",
+            "Recurrent tracked-snap events (CoxTimeVaryingFitter)",
+        ],
+        key="cox_event_choice",
+    )
+    event_threshold = None
+    threshold_label = None
+    if event_choice == "Reaching M career games started":
+        event_threshold = st.number_input("Games-started threshold", 1, 200, 10, step=1,
+                                          key="cox_starts_threshold")
+        threshold_label = "career starts"
+    elif event_choice == "Reaching N career snaps":
+        event_threshold = st.number_input("Career-snap threshold", 1, 10000, 500, step=50,
+                                          key="cox_snaps_threshold")
+        threshold_label = "career snaps"
+    elif event_choice == "Reaching N tracked ball snaps":
+        event_threshold = st.number_input("Tracked ball-snap threshold", 1, 500, 50, step=10,
+                                          key="cox_tracked_snap_threshold")
+        threshold_label = "tracked ball snaps"
+    elif event_choice == "Recurrent tracked-snap events (CoxTimeVaryingFitter)":
+        recurrent_k = st.number_input(
+            "Number of equal snap ranges (k)", min_value=1, max_value=50, value=5, step=1,
+            key="cox_recurrent_k",
+        )
+        recurrent_game_plays = cached_game_tracking_plays(ENGINE, cfg)
+        max_recurrent_snaps = int(
+            recurrent_game_plays.groupby("nfl_id")["has_ball_snap"].sum().max()
+        ) if not recurrent_game_plays.empty else 0
+        recurrent_snap_width = max(1, int(np.ceil(max_recurrent_snaps / recurrent_k)))
+        st.caption(
+            f"Maximum observed tracked snaps per player: {max_recurrent_snaps:,}. "
+            f"Each recurrent event represents another {recurrent_snap_width:,} tracked ball snaps."
+        )
+        event_threshold = recurrent_snap_width
+        threshold_label = "tracked snaps per recurrent event"
+
+    stratify_by = st.radio(
+        "Stratification",
+        ["Position group", "Exact position", "None"],
+        horizontal=True,
+        key="cox_stratify_by",
+    )
+
+    available_features = [column for column in cox_feature_labels if column in df.columns]
+    with st.form("lifelines_cox_config"):
+        selected_features = st.multiselect(
+            "Future-combine-compatible covariates",
+            available_features,
+            default=[column for column in ["height", "weight", "forty", "vertical", "broad_jump",
+                                           "three_cone", "short_shuttle"] if column in available_features],
+            format_func=lambda column: cox_feature_labels[column],
+        )
+        scoring_horizon = st.number_input("Ranking horizon (team games)", 1, 300, 34, step=1)
+        missing_policy = st.radio(
+            "Tracking missing-data policy",
+            ["Exclude incomplete rows", "Median impute + coverage flag"],
+            horizontal=True,
+        )
+        run_cox_lifelines = st.form_submit_button("Fit stratified Cox model", type="primary")
+
+    if not run_cox_lifelines:
+        st.info("Configure the event, covariates, and stratification, then fit the model.")
+        return
+    if not selected_features:
+        st.info("Select at least one covariate.")
+        return
+
+    cox_positions = df.copy()
+    cox_positions = cox_positions.dropna(subset=["nfl_id", "pos_group", "position"])
+    cox_positions = cox_positions.reset_index(drop=True)
+
+    recurrent_mode = event_choice == "Recurrent tracked-snap events (CoxTimeVaryingFitter)"
+    if recurrent_mode:
+        recurrent_intervals, recurrent_snap_width, max_recurrent_snaps = nd.tracked_snap_recurrent_intervals(
+            recurrent_game_plays,
+            cached_team_game_counts(ENGINE, cfg),
+            dict(zip(cox_positions["nfl_id"], cox_positions["draft_year"])),
+            k=int(recurrent_k),
+        )
+        cox_positions = cox_positions.merge(recurrent_intervals, on="nfl_id", how="inner")
+    elif event_choice == "Reaching M career games started":
+        cox_positions["T"] = pd.to_numeric(cox_positions["career_games_active"], errors="coerce")
+        cox_positions["event"] = pd.to_numeric(cox_positions["career_games_started"], errors="coerce").ge(event_threshold).astype(int)
+    elif event_choice == "Reaching N career snaps":
+        cox_positions["T"] = pd.to_numeric(cox_positions["career_games_active"], errors="coerce")
+        cox_positions["event"] = pd.to_numeric(cox_positions["total_snaps"], errors="coerce").ge(event_threshold).astype(int)
+    elif event_choice == "NFL participation dropout":
+        participation = nd.summarize_participation(cached_participation_weeks(ENGINE, cfg))
+        cox_positions = cox_positions.merge(participation, on="nfl_id", how="inner")
+        team_games = cached_team_game_counts(ENGINE, cfg)
+        cox_positions["T"] = cox_positions.apply(
+            lambda row: max(1, nd.team_game_duration(
+                int(row["nfl_id"]), int(row["last_season"]), int(row["last_week"]),
+                int(row["draft_year"]), team_games, str(row["last_season_type"])
+            )), axis=1,
+        )
+        cox_positions["event"] = pd.to_numeric(cox_positions["event"], errors="coerce").fillna(0).astype(int)
+    else:
+        tracked = nd.summarize_tracked_snap_milestones(
+            cached_game_tracking_plays(ENGINE, cfg), threshold=int(event_threshold)
+        )
+        cox_positions = cox_positions.merge(tracked, on="nfl_id", how="inner")
+        team_games = cached_team_game_counts(ENGINE, cfg)
+        cox_positions["T"] = cox_positions.apply(
+            lambda row: max(1, nd.team_game_duration(
+                int(row["nfl_id"]),
+                int(row["event_season"] if row["event"] == 1 else row["last_season"]),
+                int(row["event_week"] if row["event"] == 1 else row["last_week"]),
+                int(row["draft_year"]), team_games,
+                str(row["event_season_type"] if row["event"] == 1 else row["last_season_type"]),
+            )), axis=1,
+        )
+
+    if recurrent_mode:
+        cox_positions["start"] = pd.to_numeric(cox_positions["start"], errors="coerce")
+        cox_positions["stop"] = pd.to_numeric(cox_positions["stop"], errors="coerce")
+        cox_positions = cox_positions.dropna(subset=["start", "stop", "event", "pos_group", "position"])
+        cox_positions = cox_positions[cox_positions["stop"] > cox_positions["start"]].reset_index(drop=True)
+    else:
+        cox_positions["T"] = pd.to_numeric(cox_positions["T"], errors="coerce")
+        cox_positions = cox_positions.dropna(subset=["T", "event", "pos_group", "position"])
+        cox_positions = cox_positions[cox_positions["T"] > 0].reset_index(drop=True)
+
+    numeric = cox_positions[selected_features].apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
+    tracking_features = [column for column in selected_features if column in nd.TRACK40 or column.startswith("drill_")]
+    if tracking_features and missing_policy == "Exclude incomplete rows":
+        complete_mask = numeric[tracking_features].notna().all(axis=1)
+        cox_positions = cox_positions.loc[complete_mask].reset_index(drop=True)
+        numeric = numeric.loc[complete_mask].reset_index(drop=True)
+    elif tracking_features:
+        coverage = numeric[tracking_features].notna().all(axis=1).astype(float)
+        numeric = pd.concat([numeric, coverage.rename("has_tracking_coverage")], axis=1)
+
+    numeric = numeric.dropna(axis=1, how="all").loc[:, lambda frame: frame.nunique(dropna=True) > 1]
+    imputed = numeric.fillna(numeric.median())
+    imputed = imputed.dropna(axis=1, how="all")
+    if imputed.empty:
+        st.info("No usable covariates remain after missing-data filtering.")
+        return
+
+    fit_event_count = int(cox_positions["event"].sum())
+    if recurrent_mode:
+        recurrent_censored_count = int(cox_positions["event"].eq(0).sum())
+        if cox_positions["nfl_id"].nunique() < 20 or fit_event_count < 5 or recurrent_censored_count < 5:
+            st.info(
+                f"Insufficient recurrent-event data: players={cox_positions['nfl_id'].nunique()}, "
+                f"event intervals={fit_event_count}, censored intervals={recurrent_censored_count}."
+            )
+            return
+    elif len(cox_positions) < 20 or min(fit_event_count, len(cox_positions) - fit_event_count) < 5:
+        st.info(f"Insufficient data: n={len(cox_positions)}, events={fit_event_count}, censored={len(cox_positions)-fit_event_count}")
+        return
+
+    scaler = StandardScaler()
+    fit_index = (
+        pd.Index([f"interval_{index}" for index in range(len(cox_positions))], name="interval_id")
+        if recurrent_mode
+        else pd.Index([nd.cox_player_index(nfl_id) for nfl_id in cox_positions["nfl_id"]], name="nfl_id")
+    )
+    scaled = pd.DataFrame(scaler.fit_transform(imputed), columns=imputed.columns, index=fit_index)
+    strata_column = None if stratify_by == "None" else ("pos_group" if stratify_by == "Position group" else "position")
+    if recurrent_mode:
+        if CoxTimeVaryingFitter is None:
+            st.error("Install lifelines with `pip install -r requirements2.txt` to use recurrent-event Cox models.")
+            return
+        fit_frame = scaled.copy()
+        fit_frame["start"] = cox_positions["start"].to_numpy(dtype=float)
+        fit_frame["stop"] = cox_positions["stop"].to_numpy(dtype=float)
+        fit_frame["event"] = cox_positions["event"].to_numpy(dtype=int)
+        fit_frame["id"] = cox_positions["nfl_id"].to_numpy()
+        if strata_column is not None:
+            fit_frame[strata_column] = cox_positions[strata_column].astype(str).to_numpy()
+
+        ctv = CoxTimeVaryingFitter(penalizer=0.1)
+        try:
+            ctv.fit(
+                fit_frame,
+                id_col="id",
+                start_col="start",
+                stop_col="stop",
+                event_col="event",
+                strata=[strata_column] if strata_column else None,
+                show_progress=False,
+            )
+        except (ValueError, TypeError, np.linalg.LinAlgError) as error:
+            st.error(f"Recurrent Cox model could not be fit: {error}")
+            return
+
+        interval_hazard = ctv.predict_partial_hazard(fit_frame).to_numpy().reshape(-1)
+        recurrent_scores = pd.DataFrame({
+            "nfl_id": cox_positions["nfl_id"].to_numpy(),
+            "position": cox_positions["position"].to_numpy(),
+            "pos_group": cox_positions["pos_group"].to_numpy(),
+            "interval_hazard": interval_hazard,
+            "event_intervals": cox_positions["event"].to_numpy(dtype=int),
+        }).groupby(["nfl_id", "position", "pos_group"], as_index=False).agg(
+            partial_hazard_score=("interval_hazard", "mean"),
+            observed_recurrent_events=("event_intervals", "sum"),
+        )
+        recurrent_scores["within_position_rank"] = recurrent_scores.groupby(
+            "position" if stratify_by == "Exact position" else "pos_group"
+        )["partial_hazard_score"].rank(method="first", ascending=False).astype(int)
+        recurrent_summary = ctv.summary.reset_index().rename(columns={
+            "covariate": "covariate", "coef": "beta", "exp(coef)": "hazard_ratio",
+            "exp(coef) lower 95%": "hr_low", "exp(coef) upper 95%": "hr_high", "p": "p_value",
+        })
+
+        recurrent_metrics = st.columns(4)
+        recurrent_metrics[0].metric("Players", f"{recurrent_scores['nfl_id'].nunique():,}")
+        recurrent_metrics[1].metric("Snap-bin width n", f"{recurrent_snap_width:,}")
+        recurrent_metrics[2].metric("Events", f"{int(cox_positions['event'].sum()):,}")
+        recurrent_metrics[3].metric("Maximum snaps", f"{max_recurrent_snaps:,}")
+        st.caption(
+            f"Each event is another {recurrent_snap_width:,} tracked `ball_snap` markers; "
+            f"k={int(recurrent_k)} equal ranges span the observed maximum. Intervals use counting-process "
+            "start/stop team-game time with within-game ordering. Scores rank recurrent event intensity, "
+            "not a one-time event probability."
+        )
+        st.subheader("Recurrent-event coefficients")
+        st.dataframe(recurrent_summary.round(4), hide_index=True, width="stretch")
+        render_cox_effect_plot(recurrent_summary, key="cox_recurrent_forest")
+        recurrent_diagnostic = recurrent_scores.merge(
+            cox_positions.groupby(["nfl_id", "position"], as_index=False)["event"].sum()
+            .rename(columns={"event": "recurrent_events"}),
+            on=["nfl_id", "position"], how="left",
+        )
+        st.subheader("Recurrent events vs fitted intensity")
+        st.plotly_chart(
+            px.scatter(
+                recurrent_diagnostic,
+                x="partial_hazard_score",
+                y="recurrent_events",
+                color="position",
+                hover_data=["nfl_id", "within_position_rank"],
+                labels={
+                    "partial_hazard_score": "Mean partial-hazard score",
+                    "recurrent_events": "Observed recurrent events",
+                },
+            ),
+            width="stretch",
+        )
+        st.subheader("Players ranked by recurrent event intensity")
+        st.dataframe(
+            recurrent_scores.sort_values(["pos_group", "within_position_rank"]).round(4),
+            hide_index=True,
+            width="stretch",
+        )
+
+        st.caption(
+            "CoxTimeVaryingFitter models recurrent event intensity. It does not expose a static "
+            "one-time survival probability; partial hazard is the score used for ranking."
+        )
+
+        recurrent_payload = {
+            "model": ctv,
+            "scaler": scaler,
+            "feature_medians": imputed.median(),
+            "model_features": list(imputed.columns),
+            "strata_column": strata_column,
+            "event_choice": event_choice,
+            "k_ranges": int(recurrent_k),
+            "snap_bin_width": recurrent_snap_width,
+        }
+        st.session_state["cox_lifelines_export"] = recurrent_payload
+        st.download_button(
+            "Download recurrent Cox model (pickle)", pickle.dumps(recurrent_payload),
+            "lifelines_recurrent_cox_model.pkl", "application/octet-stream",
+        )
+
+        st.subheader("Infer recurrent event intensity")
+        infer_position = st.selectbox(
+            "Prospect position",
+            sorted(cox_positions["position"].dropna().astype(str).unique()),
+            key="cox_recurrent_inference_position",
+        )
+        recurrent_raw = {}
+        recurrent_cols = st.columns(3)
+        for index, feature in enumerate(imputed.columns):
+            recurrent_raw[feature] = recurrent_cols[index % 3].number_input(
+                cox_feature_labels.get(feature, feature),
+                value=float(imputed[feature].median()), format="%.4f",
+                key=f"cox_recurrent_inference_{feature}",
+            )
+        if st.button("Score recurrent intensity", key="cox_recurrent_infer"):
+            inference = pd.DataFrame([recurrent_raw])
+            inference = pd.DataFrame(scaler.transform(inference), columns=imputed.columns)
+            if strata_column == "pos_group":
+                inference["pos_group"] = nd.POS_GROUP.get(infer_position, "OTHER")
+            elif strata_column == "position":
+                inference["position"] = infer_position
+            intensity = float(ctv.predict_partial_hazard(inference).iloc[0])
+            st.metric("Relative recurrent-event intensity", f"{intensity:.4f}")
+        recurrent_csv = st.file_uploader(
+            "Prospect CSV for recurrent-event ranking", type=["csv"], key="cox_recurrent_csv"
+        )
+        if recurrent_csv is not None:
+            try:
+                recurrent_prospects = pd.read_csv(recurrent_csv)
+                if "position" not in recurrent_prospects.columns and "combine_position" in recurrent_prospects.columns:
+                    recurrent_prospects["position"] = recurrent_prospects["combine_position"]
+                if "pos_group" not in recurrent_prospects.columns:
+                    recurrent_prospects["pos_group"] = recurrent_prospects["position"].map(nd.POS_GROUP).fillna("OTHER")
+                recurrent_scores = []
+                for _, prospect in recurrent_prospects.iterrows():
+                    raw = {
+                        feature: pd.to_numeric(pd.Series([prospect.get(feature)]), errors="coerce")
+                        .fillna(float(imputed[feature].median())).iloc[0]
+                        for feature in imputed.columns
+                    }
+                    inference = pd.DataFrame(scaler.transform(pd.DataFrame([raw])), columns=imputed.columns)
+                    if strata_column == "pos_group":
+                        inference["pos_group"] = str(prospect["pos_group"])
+                    elif strata_column == "position":
+                        inference["position"] = str(prospect["position"])
+                    recurrent_scores.append({
+                        "display_name": prospect.get("display_name", "Prospect"),
+                        "position": prospect.get("position", prospect["pos_group"]),
+                        "pos_group": prospect["pos_group"],
+                        "partial_hazard_score": float(ctv.predict_partial_hazard(inference).iloc[0]),
+                    })
+                recurrent_results = pd.DataFrame(recurrent_scores)
+                rank_group = "position" if stratify_by == "Exact position" else "pos_group"
+                recurrent_results["within_position_rank"] = recurrent_results.groupby(rank_group)[
+                    "partial_hazard_score"
+                ].rank(method="first", ascending=False).astype(int)
+                st.subheader("Prospect recurrent-event intensity ranking")
+                st.dataframe(
+                    recurrent_results.sort_values([rank_group, "within_position_rank"]),
+                    hide_index=True,
+                    width="stretch",
+                )
+                st.download_button(
+                    "Download recurrent prospect rankings",
+                    recurrent_results.to_csv(index=False),
+                    "cox_recurrent_prospect_rankings.csv",
+                    "text/csv",
+                )
+            except Exception as error:
+                st.error(f"Prospect CSV could not be scored: {error}")
+        return
+
+    strata_values = cox_positions[strata_column].astype(str).to_numpy() if strata_column else None
+    fit_frame = nd.build_cox_fit_frame(
+        scaled,
+        cox_positions["T"].to_numpy(dtype=float),
+        cox_positions["event"].to_numpy(dtype=int),
+        strata_values if strata_values is not None else np.full(len(cox_positions), "ALL", dtype=str),
+    )
+    cox_positions = cox_positions.copy()
+    cox_positions["_cox_index"] = pd.Index(
+        [nd.cox_player_index(nfl_id) for nfl_id in cox_positions["nfl_id"]],
+        name="nfl_id",
+    )
+    cox_positions = cox_positions.set_index("_cox_index").loc[fit_frame.index].reset_index(drop=True)
+
+    if strata_column is None:
+        fit_frame = fit_frame.drop(columns=["pos_group"])
+
+    cph = CoxPHFitter(penalizer=0.1)
+    cph.fit(fit_frame, duration_col="T", event_col="event",
+            strata=["pos_group"] if strata_column is not None else None,
+            show_progress=False)
+
+    risk = cph.predict_partial_hazard(fit_frame).to_numpy().reshape(-1)
+    c_index = nd.cox_concordance_index(fit_frame["T"], fit_frame["event"], risk,
+                                       strata=fit_frame["pos_group"] if strata_column else None)
+    residuals = cph.compute_residuals(fit_frame, kind="martingale")
+    residual_values = residuals["martingale"].to_numpy(dtype=float) if isinstance(residuals, pd.DataFrame) else np.asarray(residuals)
+
+    summary = cph.summary.reset_index().rename(columns={
+        "covariate": "covariate", "coef": "beta", "exp(coef)": "hazard_ratio",
+        "exp(coef) lower 95%": "hr_low", "exp(coef) upper 95%": "hr_high", "p": "p_value",
+    })
+
+    metric_cols = st.columns(4)
+    metric_cols[0].metric("Players", f"{len(fit_frame):,}")
+    metric_cols[1].metric("Events", f"{int(fit_frame['event'].sum()):,}")
+    metric_cols[2].metric("C-index", f"{c_index:.3f}")
+    metric_cols[3].metric("Strata", strata_column or "None")
+
+    st.subheader("Coefficient and hazard summary")
+    st.dataframe(summary.round(4), hide_index=True, width="stretch")
+    render_cox_effect_plot(summary, key="cox_static_forest")
+
+    checkpoint_rows = []
+    checkpoint_times = sorted(set([17, 34, 51, int(scoring_horizon)]))
+    checkpoint_times = [time for time in checkpoint_times if time <= fit_frame["T"].max()]
+    for checkpoint in checkpoint_times:
+        survival_probability = cph.predict_survival_function(fit_frame, times=[checkpoint]).iloc[0].to_numpy()
+        checkpoint_rows.append(nd.cox_checkpoint_metrics(
+            fit_frame["T"], fit_frame["event"], 1 - survival_probability, checkpoint
+        ))
+    st.subheader("Checkpoint AUC and Brier")
+    st.dataframe(pd.DataFrame(checkpoint_rows).round(4), hide_index=True, width="stretch")
+
+    risk_percentile = pd.Series(risk, index=fit_frame.index).rank(method="first", pct=True)
+    risk_groups = pd.cut(
+        risk_percentile,
+        bins=[0, 1/3, 2/3, 1],
+        labels=["Lower risk", "Middle risk", "Higher risk"],
+        include_lowest=True,
+    )
+    survival_fig = go.Figure()
+    curve_times = np.linspace(0, fit_frame["T"].max(), min(100, int(fit_frame["T"].max()) + 1))
+    for risk_group in ["Lower risk", "Middle risk", "Higher risk"]:
+        group_indices = risk_groups[risk_groups == risk_group].index
+        if len(group_indices) == 0:
+            continue
+        representative_index = group_indices[len(group_indices) // 2]
+        curve = cph.predict_survival_function(
+            fit_frame.loc[[representative_index]], times=curve_times
+        ).iloc[:, 0]
+        curve_values = curve.to_numpy() if event_choice == "NFL participation dropout" else 1 - curve.to_numpy()
+        survival_fig.add_trace(go.Scatter(x=curve.index, y=curve_values, mode="lines", name=risk_group))
+    survival_fig.update_layout(
+        xaxis_title="Team games since draft",
+        yaxis_title=("No-participation-dropout probability" if event_choice == "NFL participation dropout" else "Event probability"),
+        yaxis=dict(range=[0, 1.02]),
+    )
+    st.subheader("Modeled survival curves")
+    st.plotly_chart(survival_fig, width="stretch")
+
+    horizon_survival = cph.predict_survival_function(fit_frame, times=[scoring_horizon]).iloc[0].to_numpy()
+    ranked = cox_positions.copy()
+    ranked["risk_score"] = risk
+    ranked["martingale_residual"] = residual_values
+    ranked["event_probability"] = 1 - horizon_survival
+    favorable_event = event_choice != "NFL participation dropout"
+    ranked["within_position_rank"] = ranked.groupby("position")["event_probability"].rank(
+        method="first", ascending=not favorable_event
+    ).astype(int)
+    st.subheader("Martingale residual diagnostic")
+    st.plotly_chart(
+        px.scatter(
+            ranked,
+            x="risk_score",
+            y="martingale_residual",
+            color="position",
+            hover_data=["display_name", "T", "event"],
+            labels={
+                "risk_score": "Partial-hazard score",
+                "martingale_residual": "Martingale residual",
+            },
+        ),
+        width="stretch",
+    )
+    st.subheader("Candidate ranking")
+    st.dataframe(
+        ranked.sort_values(["position", "within_position_rank"])[[
+            "within_position_rank", "display_name", "position", "pos_group",
+            "event_probability", "risk_score", "martingale_residual", "T", "event",
+        ]].round(4), hide_index=True, width="stretch",
+    )
+
+    st.subheader("Final fitted model")
+    export_payload = {
+        "model": cph,
+        "scaler": scaler,
+        "feature_medians": imputed.median(),
+        "model_features": list(numeric.columns),
+        "strata_column": strata_column,
+        "event_choice": event_choice,
+        "threshold": event_threshold,
+        "horizon_team_games": int(scoring_horizon),
+    }
+    st.session_state["cox_lifelines_export"] = export_payload
+    st.download_button(
+        "Download fitted Cox model (pickle)",
+        pickle.dumps(export_payload),
+        "lifelines_cox_model.pkl",
+        "application/octet-stream",
+    )
+
+    st.subheader("Infer on a new player")
+    inference_position = st.selectbox("New prospect position", sorted(cox_positions["position"].dropna().astype(str).unique()), key="cox_inference_position")
+    inference_pos_group = nd.POS_GROUP.get(inference_position, "OTHER")
+    inference_values = {}
+    inference_cols = st.columns(3)
+    for index, feature in enumerate(imputed.columns):
+        if feature == "has_tracking_coverage":
+            inference_values[feature] = inference_cols[index % 3].selectbox(
+                "Tracking coverage", [0.0, 1.0], index=1, key="cox_inference_tracking_coverage"
+            )
+        else:
+            inference_values[feature] = inference_cols[index % 3].number_input(
+                cox_feature_labels.get(feature, feature),
+                value=float(imputed[feature].median()), format="%.4f",
+                key=f"cox_inference_{feature}",
+            )
+    if st.button("Run new-player inference", type="primary", key="cox_run_inference"):
+        raw = pd.DataFrame([inference_values])
+        standardized = scaler.transform(raw)
+        inference_frame = pd.DataFrame(standardized, columns=imputed.columns)
+        if strata_column == "pos_group":
+            inference_frame["pos_group"] = inference_pos_group
+        elif strata_column == "position":
+            inference_frame["pos_group"] = inference_position
+        partial_hazard = float(cph.predict_partial_hazard(inference_frame).iloc[0])
+        survival = float(cph.predict_survival_function(inference_frame, times=[scoring_horizon]).iloc[0, 0])
+        st.columns(3)[0].metric("Partial hazard", f"{partial_hazard:.4f}")
+        st.columns(3)[1].metric("Event probability", f"{(1-survival):.1%}")
+        st.columns(3)[2].metric("Survival probability", f"{survival:.1%}")
+
+    st.subheader("Rank prospects from CSV")
+    prospect_file = st.file_uploader("Prospect CSV", type=["csv"], key="cox_prospect_csv")
+    if prospect_file is not None:
+        prospects = pd.read_csv(prospect_file)
+        if "pos_group" not in prospects.columns and "position" in prospects.columns:
+            prospects["pos_group"] = prospects["position"].map(nd.POS_GROUP).fillna("OTHER")
+        if "pos_group" not in prospects.columns:
+            st.error("CSV must include position or pos_group.")
+        else:
+            rows = []
+            for _, prospect in prospects.iterrows():
+                raw_values = {}
+                for feature in imputed.columns:
+                    if feature == "has_tracking_coverage":
+                        raw_values[feature] = float(any(pd.notna(prospect.get(c)) for c in tracking_features))
+                    elif feature in prospects.columns:
+                        raw_values[feature] = pd.to_numeric(pd.Series([prospect[feature]]), errors="coerce").fillna(float(imputed[feature].median())).iloc[0]
+                    else:
+                        raw_values[feature] = float(imputed[feature].median())
+                frame = pd.DataFrame([raw_values])
+                frame = pd.DataFrame(scaler.transform(frame), columns=imputed.columns)
+                pos_group = str(prospect["pos_group"])
+                position = str(prospect.get("position", pos_group))
+                if strata_column == "pos_group":
+                    frame["pos_group"] = pos_group
+                elif strata_column == "position":
+                    frame["pos_group"] = position
+                partial_hazard = float(cph.predict_partial_hazard(frame).iloc[0])
+                survival = float(cph.predict_survival_function(frame, times=[scoring_horizon]).iloc[0, 0])
+                rows.append({
+                    "display_name": prospect.get("display_name", "Prospect"),
+                    "position": position, "pos_group": pos_group,
+                    "partial_hazard_score": partial_hazard,
+                    "event_probability": 1 - survival,
+                    "survival_probability": survival,
+                })
+            prospect_results = pd.DataFrame(rows)
+            prospect_rank_group = "position" if strata_column == "position" else "pos_group"
+            prospect_results["within_position_rank"] = prospect_results.groupby(prospect_rank_group)["event_probability"].rank(
+                method="first", ascending=not favorable_event
+            ).astype(int)
+            st.subheader("Prospect eligibility ranking")
+            st.dataframe(prospect_results.sort_values(["pos_group", "within_position_rank"]).round(4),
+                         hide_index=True, width="stretch")
+            st.download_button("Download prospect rankings", prospect_results.to_csv(index=False),
+                               "cox_prospect_rankings.csv", "text/csv")
+
+with tab_cox:
+    render_lifelines_cox_tab()
+
+# ---- Participation and milestone survival analysis ----------------------- #
+with tab_participation:
+    st.subheader("Cox models for participation or tracked-snap milestones")
+    st.markdown(
+        "Choose a participation-dropout endpoint or a first-crossing event for a threshold count "
+        "of tracked `ball_snap` markers. The tracked-snap option is a 2023–2025 activity proxy; "
+        "it is not an official career snap count or an official start count."
+    )
+
+    participation_weeks = cached_participation_weeks(ENGINE, cfg)
+    participation_summary = nd.summarize_participation(participation_weeks)
+    if participation_summary.empty:
+        st.info("No regular-season or postseason player participation was found in the games data.")
+    else:
+        observation_end_season = int(pd.to_numeric(participation_weeks["season"]).max())
+        survival_columns = [
+            "nfl_id", "display_name", "position", "pos_group", "draft_year", "draft_overall_pick",
+            "career_games_active",
+            "height", "weight", "hand_size", "arm_length", "wing_span", "ten_yd_split", "forty",
+            "vertical", "broad_jump", "three_cone", "short_shuttle", "bench_reps",
+        ] + nd.TRACK40 + DRILL_COLS
+        survival_players = df[[column for column in survival_columns if column in df.columns]].drop_duplicates("nfl_id")
+        survival_players = survival_players.merge(participation_summary, on="nfl_id", how="inner")
+        survival_players["duration_weeks"] = pd.to_numeric(survival_players["duration_weeks"], errors="coerce")
+        survival_players["event"] = pd.to_numeric(survival_players["event"], errors="coerce")
+        survival_players = survival_players.dropna(subset=["duration_weeks", "event", "pos_group", "position"])
+        survival_players["event"] = survival_players["event"].astype(int)
+        survival_players = survival_players.reset_index(drop=True)
+        if survival_players.empty:
+            st.info("No players in the current sidebar cohort have observed game participation.")
+        else:
+            team_game_counts = cached_team_game_counts(ENGINE, cfg)
+            if team_game_counts.empty:
+                survival_players["T"] = pd.to_numeric(
+                    survival_players["career_games_active"], errors="coerce"
+                ).fillna(survival_players["duration_weeks"]).clip(lower=1)
+            else:
+                survival_players["T"] = survival_players.apply(
+                    lambda row: max(
+                        1,
+                        nd.team_game_duration(
+                            nfl_id=int(row["nfl_id"]),
+                            end_season=int(row["last_season"]),
+                            end_week=int(row["last_week"]),
+                            draft_year=int(row["draft_year"]),
+                            team_games=team_game_counts,
+                            end_season_type=str(row["last_season_type"]),
+                        )
+                        or int(pd.to_numeric(pd.Series([row.get("career_games_active")]), errors="coerce").fillna(0).iloc[0]),
+                    ),
+                    axis=1,
+                )
+            max_duration = max(1, int(survival_players["T"].max()))
+            st.caption(
+                f"Observation ends in season {observation_end_season}. Time T is total distinct team games "
+                "observed since the player's draft year, from team schedule rows. Position-group strata allow separate baseline hazards while "
+                "sharing feature effects across the pooled cohort."
+            )
+            traditional_features = [
+                "height", "weight", "hand_size", "arm_length", "wing_span", "ten_yd_split", "forty",
+                "vertical", "broad_jump", "three_cone", "short_shuttle", "bench_reps",
+            ]
+            tracking_features = nd.TRACK40 + DRILL_COLS
+            traditional_available = [column for column in traditional_features if column in survival_players]
+            tracking_available = list(dict.fromkeys(
+                column for column in tracking_features if column in df.columns
+            ))
+            tracking_labels = {
+                "trk40_vmax": "40 tracking: maximum speed",
+                "trk40_t_vmax": "40 tracking: time to maximum speed",
+                "trk40_amax": "40 tracking: maximum acceleration",
+                "trk40_v1s": "40 tracking: speed at 1 second",
+                "trk40_v2s": "40 tracking: speed at 2 seconds",
+                "trk40_t10": "40 tracking: 10-yard time",
+                "trk40_t20": "40 tracking: 20-yard time",
+                "trk40_t30": "40 tracking: 30-yard time",
+                "trk40_t40": "40 tracking: 40-yard time",
+                "trk40_split_10_20": "40 tracking: 10-20 split",
+                "trk40_split_20_40": "40 tracking: 20-40 split",
+                "trk40_speed_hold": "40 tracking: speed hold",
+                "trk40_max_angle": "40 tracking: maximum turn angle",
+                "trk40_mean_speed": "40 tracking: mean speed",
+                "trk40_min_speed": "40 tracking: minimum speed",
+                "trk40_mean_accel": "40 tracking: mean acceleration",
+                "trk40_min_accel": "40 tracking: minimum acceleration",
+                "trk40_mean_jerk": "40 tracking: mean jerk",
+                "trk40_max_abs_jerk": "40 tracking: maximum absolute jerk",
+            }
+            tracking_labels.update({column: column.removeprefix("drill_").replace("__", ": ").replace("_", " ").title()
+                                    for column in tracking_available if column.startswith("drill_")})
+            combine_labels = {
+                "height": "Height (in)", "weight": "Weight (lb)", "hand_size": "Hand size (in)",
+                "arm_length": "Arm length (in)", "wing_span": "Wingspan (in)",
+                "ten_yd_split": "10-yard split (s)", "forty": "40-yard dash (s)",
+                "vertical": "Vertical jump (in)", "broad_jump": "Broad jump (in)",
+                "three_cone": "Three-cone drill (s)", "short_shuttle": "Short shuttle (s)",
+                "bench_reps": "Bench press reps",
+            }
+            event_mode = st.selectbox(
+                "Event definition",
+                ["NFL participation dropout", "Reaching N tracked ball snaps"],
+                key="participation_event_mode",
+            )
+            snap_threshold = 1
+            if event_mode == "Reaching N tracked ball snaps":
+                snap_threshold = st.number_input(
+                    "Tracked ball-snap threshold", min_value=1, max_value=500,
+                    value=50, step=10, key="participation_snap_threshold",
+                    help="Count the player's distinct tracked plays containing a ball_snap marker.",
+                )
+            tracking_missing_policy = st.radio(
+                "Tracking missing-data policy",
+                ["Exclude incomplete tracking rows", "Median impute + coverage flag"],
+                horizontal=True,
+                key="participation_tracking_missing_policy",
+            )
+
+            with st.form("participation_cox_config"):
+                feature_cols = st.columns(2)
+                selected_traditional = feature_cols[0].multiselect(
+                    "Traditional combine measurements", traditional_available,
+                    default=[column for column in ["forty", "height", "weight", "vertical", "broad_jump",
+                                                   "three_cone", "short_shuttle"] if column in traditional_available],
+                    format_func=lambda column: combine_labels[column],
+                )
+                selected_tracking = feature_cols[1].multiselect(
+                    "Combine tracking-derived features", tracking_available,
+                    default=[column for column in ["trk40_vmax", "trk40_t10", "trk40_split_10_20",
+                                                   "trk40_speed_hold", "trk40_mean_accel", "trk40_max_abs_jerk"]
+                             if column in tracking_available],
+                    format_func=lambda column: tracking_labels.get(column, column.replace("_", " ").title()),
+                )
+                survival_horizon = st.number_input(
+                    "Ranking horizon (team games)", min_value=1, max_value=max_duration,
+                    value=min(44, max_duration), step=1,
+                )
+                run_participation_cox = st.form_submit_button("Fit survival Cox models", type="primary")
+
+            if event_mode == "Reaching N tracked ball snaps":
+                tracked_plays = cached_game_tracking_plays(ENGINE, cfg)
+                survival_players = nd.summarize_tracked_snap_milestones(
+                    tracked_plays, threshold=int(snap_threshold)
+                ).merge(
+                    df[["nfl_id", "display_name", "position", "pos_group", "draft_year", "draft_overall_pick"]
+                       + [column for column in survival_columns if column not in {
+                           "nfl_id", "display_name", "position", "pos_group", "draft_year", "draft_overall_pick"
+                       }]],
+                    on="nfl_id", how="inner",
+                )
+                survival_players = survival_players.dropna(subset=["duration_weeks", "event", "pos_group", "position"])
+                survival_players["event"] = survival_players["event"].astype(int)
+                survival_players = survival_players.reset_index(drop=True)
+                team_game_counts = cached_team_game_counts(ENGINE, cfg)
+                survival_players["T"] = survival_players.apply(
+                    lambda row: max(
+                        1,
+                        nd.team_game_duration(
+                            nfl_id=int(row["nfl_id"]),
+                            end_season=int(row["event_season"] if row["event"] == 1 else row["last_season"]),
+                            end_week=int(row["event_week"] if row["event"] == 1 else row["last_week"]),
+                            draft_year=int(row["draft_year"]),
+                            team_games=team_game_counts,
+                            end_season_type=str(row["event_season_type"] if row["event"] == 1 else row["last_season_type"]),
+                        )
+                        or int(pd.to_numeric(pd.Series([row.get("career_games_active")]), errors="coerce").fillna(0).iloc[0]),
+                    ),
+                    axis=1,
+                )
+                event_count = int(survival_players["event"].sum())
+                max_duration = max(1, int(survival_players["T"].max()))
+
+            if event_mode == "NFL participation dropout":
+                event_count = int(survival_players["event"].sum())
+
+            count_cols = st.columns(3)
+            count_cols[0].metric("Players in endpoint cohort", f"{len(survival_players):,}")
+            count_cols[1].metric("Observed events", f"{event_count:,}")
+            count_cols[2].metric("Right-censored", f"{len(survival_players) - event_count:,}")
+
+            fit_signature = (
+                tuple(pd.to_numeric(survival_players["nfl_id"], errors="coerce").dropna().astype(int)),
+                event_mode,
+                int(snap_threshold) if event_mode == "Reaching N tracked ball snaps" else None,
+                tuple(selected_traditional),
+                tuple(selected_tracking),
+                int(survival_horizon),
+            )
+            if run_participation_cox:
+                st.session_state["participation_cox_fit_signature"] = fit_signature
+            show_participation_results = (
+                st.session_state.get("participation_cox_fit_signature") == fit_signature
+            )
+
+            if show_participation_results and CoxPHFitter is None:
+                st.error("Install the project dependencies with `pip install -r requirements2.txt` to use lifelines Cox models.")
+            elif show_participation_results:
+                if not selected_traditional or not selected_tracking:
+                    st.info("Select at least one traditional and one tracking-derived feature to compare all three models.")
+                elif len(survival_players) < 20:
+                    st.info(
+                        f"Insufficient cohort size for a stable fit: n={len(survival_players)}. "
+                        "Need at least 20 players."
+                    )
+                else:
+                    model_features = {
+                        "Traditional combine": selected_traditional,
+                        "Combine tracking": selected_tracking,
+                        "Combine + tracking": list(dict.fromkeys(selected_traditional + selected_tracking)),
+                    }
+                    fitted_models = {}
+                    metric_rows = []
+                    coefficient_tables = []
+                    for model_name, features in model_features.items():
+                        model_players = survival_players.copy().reset_index(drop=True)
+                        numeric = model_players[features].apply(pd.to_numeric, errors="coerce")
+                        numeric = numeric.replace([np.inf, -np.inf], np.nan)
+                        numeric = numeric.dropna(axis=1, how="all")
+                        numeric = numeric.loc[:, numeric.nunique(dropna=True) > 1]
+                        if numeric.empty:
+                            st.warning(f"{model_name}: selected features have no usable variation.")
+                            continue
+                        model_event_count = int(model_players["event"].sum())
+                        if len(model_players) < 20 or min(model_event_count, len(model_players) - model_event_count) < 5:
+                            st.warning(
+                                f"{model_name}: insufficient complete-case outcomes: n={len(model_players)}, "
+                                f"events={model_event_count}, censored={len(model_players) - model_event_count}."
+                            )
+                            continue
+                        has_tracking_features = [
+                            column for column in numeric.columns
+                            if column in nd.TRACK40 or column.startswith("drill_")
+                        ]
+                        if model_name != "Traditional combine" and tracking_missing_policy == "Exclude incomplete tracking rows":
+                            complete_mask = numeric[has_tracking_features].notna().all(axis=1) if has_tracking_features else pd.Series(True, index=numeric.index)
+                            model_players = model_players.loc[complete_mask].reset_index(drop=True)
+                            numeric = numeric.loc[complete_mask].reset_index(drop=True)
+                        elif model_name != "Traditional combine" and tracking_missing_policy == "Median impute + coverage flag":
+                            coverage = numeric[has_tracking_features].notna().all(axis=1).astype(float)
+                            numeric = pd.concat([numeric, coverage.rename("has_tracking_coverage")], axis=1)
+                            model_players = model_players.reset_index(drop=True)
+                        imputed = numeric.fillna(numeric.median())
+                        feature_scaler = StandardScaler()
+                        player_index = pd.Index(
+                            [f"player_{int(nfl_id)}" for nfl_id in model_players["nfl_id"]],
+                            name="nfl_id",
+                        )
+                        scaled = pd.DataFrame(
+                            feature_scaler.fit_transform(imputed),
+                            columns=imputed.columns,
+                            index=player_index,
+                        )
+                        fit_frame = nd.build_cox_fit_frame(
+                            scaled,
+                            pd.to_numeric(model_players["T"], errors="coerce").to_numpy(dtype=float),
+                            pd.to_numeric(model_players["event"], errors="coerce").to_numpy(dtype=int),
+                            model_players["pos_group"].astype(str).to_numpy(),
+                        )
+                        if fit_frame.empty or fit_frame["T"].le(0).any():
+                            st.warning(f"{model_name}: T must be positive and no fit columns may contain NaNs.")
+                            continue
+                        model_players = model_players.copy()
+                        model_players["_cox_index"] = player_index
+                        model_players = model_players.set_index("_cox_index").loc[fit_frame.index].reset_index(drop=True)
+                        fit_event_count = int(fit_frame["event"].sum())
+                        if len(fit_frame) < 20 or min(fit_event_count, len(fit_frame) - fit_event_count) < 5:
+                            st.warning(
+                                f"{model_name}: insufficient post-filter outcomes: n={len(fit_frame)}, "
+                                f"events={fit_event_count}, censored={len(fit_frame) - fit_event_count}."
+                            )
+                            continue
+                        try:
+                            cox_model = CoxPHFitter(penalizer=0.1)
+                            cox_model.fit(
+                                fit_frame,
+                                duration_col="T",
+                                event_col="event",
+                                strata=["pos_group"],
+                                show_progress=False,
+                            )
+                            risk = cox_model.predict_partial_hazard(fit_frame).to_numpy().reshape(-1)
+                            with warnings.catch_warnings():
+                                warnings.filterwarnings(
+                                    "ignore",
+                                    message="DataFrame Index is not unique, defaulting to incrementing index instead.",
+                                    category=UserWarning,
+                                )
+                                martingale = cox_model.compute_residuals(fit_frame, kind="martingale")
+                            if isinstance(martingale, pd.DataFrame):
+                                martingale_column = (
+                                    "martingale" if "martingale" in martingale.columns
+                                    else martingale.columns[0]
+                                )
+                                martingale_values = martingale[martingale_column].to_numpy(dtype=float)
+                            elif isinstance(martingale, pd.Series):
+                                martingale_values = martingale.to_numpy(dtype=float)
+                            else:
+                                martingale_values = np.asarray(martingale, dtype=float).reshape(-1)
+                            c_index = nd.cox_concordance_index(
+                                fit_frame["T"], fit_frame["event"], risk,
+                                strata=fit_frame["pos_group"],
+                            )
+                            horizon_survival = cox_model.predict_survival_function(
+                                fit_frame, times=[float(survival_horizon)]
+                            ).iloc[0].to_numpy()
+                            player_scores = model_players.copy()
+                            player_scores["risk_score"] = risk
+                            player_scores["martingale_residual"] = martingale_values
+                            player_scores["predicted_event_probability"] = 1 - horizon_survival
+
+                            checkpoints = sorted(set(
+                                checkpoint for checkpoint in [22, 44, 66, int(survival_horizon)]
+                                if checkpoint <= max_duration
+                            ))
+                            for checkpoint in checkpoints:
+                                survival_probability = cox_model.predict_survival_function(
+                                    fit_frame, times=[float(checkpoint)]
+                                ).iloc[0].to_numpy()
+                                metric_rows.append({
+                                    "model": model_name,
+                                    **nd.cox_checkpoint_metrics(
+                                        model_players["T"],
+                                        model_players["event"],
+                                        1 - survival_probability,
+                                        checkpoint,
+                                    ),
+                                })
+
+                            summary = cox_model.summary.rename_axis("covariate").reset_index()
+                            summary = summary.rename(columns={
+                                "coef": "beta_per_sd",
+                                "exp(coef)": "hazard_ratio_per_sd",
+                                "exp(coef) lower 95%": "hr_95_low",
+                                "exp(coef) upper 95%": "hr_95_high",
+                                "p": "p_value",
+                            })
+                            summary["model"] = model_name
+                            coefficient_tables.append(summary[[
+                                "model", "covariate", "beta_per_sd", "se(coef)", "hazard_ratio_per_sd",
+                                "hr_95_low", "hr_95_high", "p_value",
+                            ]])
+                            metric_rows.append({
+                                "model": model_name,
+                                "checkpoint": np.nan,
+                                "n_known": len(model_players),
+                                "n_events": int(model_players["event"].sum()),
+                                "auc": np.nan,
+                                "brier": np.nan,
+                                "players": len(survival_players),
+                                "events": int(model_players["event"].sum()),
+                                "c_index": c_index,
+                                "mean_event_probability_at_horizon": float(player_scores["predicted_event_probability"].mean()),
+                                "features_used": len(numeric.columns),
+                            })
+                            fitted_models[model_name] = {
+                                "fit": cox_model,
+                                "fit_frame": fit_frame,
+                                "players": player_scores,
+                                "risk": risk,
+                                "martingale": martingale_values,
+                                "scaler_object": feature_scaler,
+                                "feature_medians": imputed.median(),
+                                "model_features": list(numeric.columns),
+                            }
+                        except (ValueError, np.linalg.LinAlgError, FloatingPointError) as error:
+                            st.warning(f"{model_name} could not be fit: {error}")
+
+                    if fitted_models:
+                        comparison = pd.DataFrame([
+                            row for row in metric_rows if "c_index" in row
+                        ])[ ["model", "players", "events", "features_used", "c_index",
+                             "mean_event_probability_at_horizon"] ]
+                        st.subheader("Pooled model comparison")
+                        st.caption(
+                            "All models use the same players; missing predictor values are median-imputed and "
+                            "features are standardized. C-index and checkpoint scores are apparent/in-sample "
+                            "estimates, not held-out validation. Hazard ratios are per 1 SD increase."
+                        )
+                        st.dataframe(comparison.round(4), hide_index=True, width="stretch")
+
+                        st.subheader("Beta coefficients and hazard ratios")
+                        coefficient_frame = pd.concat(coefficient_tables, ignore_index=True)
+                        selected_effect_model = st.selectbox(
+                            "Coefficient model", list(fitted_models), key="participation_effect_model"
+                        )
+                        st.dataframe(
+                            coefficient_frame[coefficient_frame["model"] == selected_effect_model]
+                            .drop(columns="model").sort_values("p_value").round(4),
+                            hide_index=True,
+                            width="stretch",
+                        )
+
+                        st.subheader("Checkpoint AUC and Brier scores")
+                        checkpoint_frame = pd.DataFrame([
+                            row for row in metric_rows if "c_index" not in row
+                        ])
+                        st.dataframe(
+                            checkpoint_frame.rename(columns={
+                                "checkpoint": "weeks",
+                                "n_known": "known_status_n",
+                                "n_events": "events_by_checkpoint",
+                                "auc": "time_dependent_auc",
+                                "brier": "brier_score",
+                            }).round(4),
+                            hide_index=True,
+                            width="stretch",
+                        )
+
+                        selected_rank_model = st.selectbox(
+                            "Model for survival curves and candidate ranking",
+                            list(fitted_models), key="participation_rank_model",
+                        )
+                        selected_result = fitted_models[selected_rank_model]
+                        scored = selected_result["players"].copy()
+                        risk_percentile = scored["risk_score"].rank(method="first", pct=True)
+                        event_risk_labels = [
+                            "Lower event hazard", "Middle event hazard", "Higher event hazard"
+                        ]
+                        scored["risk_group"] = pd.cut(
+                            risk_percentile,
+                            bins=[0, 1 / 3, 2 / 3, 1],
+                            labels=event_risk_labels,
+                            include_lowest=True,
+                        )
+                        survival_fig = go.Figure()
+                        curve_times = np.linspace(0, max_duration, min(100, max_duration + 1))
+                        for risk_group in event_risk_labels:
+                            group_indices = scored.index[scored["risk_group"] == risk_group]
+                            if len(group_indices) == 0:
+                                continue
+                            representative_index = group_indices[len(group_indices) // 2]
+                            representative_row = scored.loc[[representative_index]]
+                            representative_nfl_id = int(representative_row["nfl_id"].iloc[0])
+                            representative_fit_index = nd.cox_player_index(representative_nfl_id)
+                            if representative_fit_index not in selected_result["fit_frame"].index:
+                                continue
+                            curve = selected_result["fit"].predict_survival_function(
+                                selected_result["fit_frame"].loc[[representative_fit_index]],
+                                times=curve_times,
+                            ).iloc[:, 0]
+                            curve_values = (
+                                curve.to_numpy()
+                                if event_mode == "NFL participation dropout"
+                                else 1 - curve.to_numpy()
+                            )
+                            survival_fig.add_trace(go.Scatter(
+                                x=curve.index, y=curve_values, mode="lines", name=risk_group,
+                            ))
+                        survival_fig.update_layout(
+                            xaxis_title="Team games since draft",
+                            yaxis_title=(
+                                "Predicted probability of no participation dropout"
+                                if event_mode == "NFL participation dropout"
+                                else "Predicted probability of reaching the tracked snap threshold"
+                            ),
+                            yaxis=dict(range=[0, 1.02]),
+                            legend_title="Pooled-model risk group",
+                        )
+                        st.subheader("Predicted survival curves")
+                        st.plotly_chart(survival_fig, width="stretch")
+
+                        scored["within_position_rank"] = scored.groupby("position")[
+                            "predicted_event_probability"
+                        ].rank(
+                            method="first",
+                            ascending=(event_mode == "NFL participation dropout"),
+                        ).astype(int)
+                        st.subheader("Candidate ranking by position")
+                        ranking_caption = (
+                            f"Lower predicted dropout risk ranks higher at {int(scoring_horizon)} team games. "
+                            if event_mode == "NFL participation dropout"
+                            else f"Higher predicted threshold probability ranks higher at {int(survival_horizon)} weeks. "
+                        )
+                        st.caption(
+                            ranking_caption
+                            + "Rankings are exploratory model scores, not roster or contract forecasts."
+                        )
+                        ranking_columns = [
+                            "within_position_rank", "display_name", "position", "pos_group",
+                            "predicted_event_probability", "first_season", "first_season_type", "first_week",
+                            "last_season", "last_season_type", "last_week", "duration_weeks", "event",
+                            "event_season", "event_season_type", "event_week",
+                            "risk_score", "martingale_residual",
+                            "T", "participation_history", "tracked_snap_events", "draft_overall_pick",
+                        ]
+                        ranking_columns = [column for column in ranking_columns if column in scored]
+                        st.dataframe(
+                            scored.sort_values(["position", "within_position_rank"])[ranking_columns]
+                            .rename(columns={
+                                "predicted_event_probability": "event_probability",
+                                "duration_weeks": "observed_duration_weeks",
+                                "event": "event_observed",
+                                "risk_score": "partial_hazard_score",
+                                "martingale_residual": "martingale_residual",
+                            }).round(3),
+                            hide_index=True,
+                            width="stretch",
+                        )
+
+                        st.subheader("Infer on a new player")
+                        st.caption(
+                            "Enter raw combine/tracking values. They are median-imputed and standardized using "
+                            "the selected fitted model's training preprocessing."
+                        )
+                        model_features = selected_result["model_features"]
+                        feature_medians = selected_result["feature_medians"]
+                        feature_scaler = selected_result["scaler_object"]
+                        inference_position = st.selectbox(
+                            "Position group",
+                            sorted(survival_players["pos_group"].dropna().astype(str).unique()),
+                            key="participation_inference_position",
+                        )
+                        inference_cols = st.columns(3)
+                        raw_values = {}
+                        for index, feature in enumerate(model_features):
+                            median_value = float(feature_medians.get(feature, 0.0))
+                            raw_values[feature] = inference_cols[index % 3].number_input(
+                                combine_labels.get(feature, tracking_labels.get(feature, feature)),
+                                value=median_value,
+                                format="%.4f",
+                                key=f"participation_inference_{feature}",
+                            )
+                        run_inference = st.button(
+                            "Run inference", type="primary", key="participation_run_inference"
+                        )
+                        if run_inference:
+                            try:
+                                raw_frame = pd.DataFrame([raw_values])
+                                standardized = feature_scaler.transform(raw_frame)
+                                inference_frame = pd.DataFrame(
+                                    standardized,
+                                    columns=model_features,
+                                )
+                                inference_frame["pos_group"] = inference_position
+                                inference_fit = selected_result["fit"]
+                                inference_partial_hazard = float(
+                                    inference_fit.predict_partial_hazard(inference_frame).iloc[0]
+                                )
+                                inference_survival = float(
+                                    inference_fit.predict_survival_function(
+                                        inference_frame,
+                                        times=[float(survival_horizon)],
+                                    ).iloc[0, 0]
+                                )
+                                inference_event_probability = 1 - inference_survival
+                                inference_metrics = st.columns(3)
+                                inference_metrics[0].metric(
+                                    "Partial hazard score", f"{inference_partial_hazard:.4f}"
+                                )
+                                inference_metrics[1].metric(
+                                    "Event probability at horizon",
+                                    f"{inference_event_probability:.1%}",
+                                )
+                                inference_metrics[2].metric(
+                                    "Survival probability at horizon",
+                                    f"{inference_survival:.1%}",
+                                )
+                            except (ValueError, KeyError, np.linalg.LinAlgError, AttributeError) as error:
+                                st.error(f"Inference could not be completed: {error}")
+
+                        st.subheader("Rank prospects from CSV")
+                        st.caption(
+                            "CSV columns may use the app names or database-style combine names. "
+                            "Missing model features are median-imputed. Rows should include position or pos_group."
+                        )
+                        prospect_file = st.file_uploader(
+                            "Prospect combine/tracking CSV",
+                            type=["csv"],
+                            key="participation_prospect_csv",
+                        )
+                        if prospect_file is not None:
+                            try:
+                                prospects = pd.read_csv(prospect_file)
+                                if prospects.empty:
+                                    st.info("The uploaded CSV contains no prospect rows.")
+                                else:
+                                    prospects = prospects.copy()
+                                    for old_name, new_name in {
+                                        "combine_position": "position",
+                                        "nfl_position": "position",
+                                    }.items():
+                                        if old_name in prospects.columns and new_name not in prospects.columns:
+                                            prospects[new_name] = prospects[old_name]
+                                    if "pos_group" not in prospects.columns:
+                                        if "position" not in prospects.columns:
+                                            raise ValueError("CSV must include position, combine_position, or pos_group.")
+                                        prospects["pos_group"] = prospects["position"].map(nd.POS_GROUP).fillna("OTHER")
+                                    prospects["pos_group"] = prospects["pos_group"].fillna("OTHER").astype(str)
+
+                                    prospect_model_name = st.selectbox(
+                                        "Prospect scoring model",
+                                        list(fitted_models),
+                                        key="participation_prospect_model",
+                                    )
+                                    prospect_result = fitted_models[prospect_model_name]
+                                    prospect_features = prospect_result["model_features"]
+                                    prospect_medians = prospect_result["feature_medians"]
+                                    prospect_scaler = prospect_result["scaler_object"]
+                                    prospect_tracking_features = [
+                                        feature for feature in prospect_features
+                                        if feature in nd.TRACK40 or feature.startswith("drill_")
+                                    ]
+                                    prospect_rows = []
+                                    for _, prospect in prospects.iterrows():
+                                        raw_values = {}
+                                        for feature in prospect_features:
+                                            if feature == "has_tracking_coverage":
+                                                coverage = any(
+                                                    pd.notna(prospect.get(tracking_feature))
+                                                    for tracking_feature in prospect_tracking_features
+                                                )
+                                                raw_values[feature] = float(coverage)
+                                            elif feature in prospects.columns:
+                                                raw_values[feature] = pd.to_numeric(
+                                                    pd.Series([prospect[feature]]), errors="coerce"
+                                                ).fillna(float(prospect_medians.get(feature, 0.0))).iloc[0]
+                                            else:
+                                                raw_values[feature] = float(prospect_medians.get(feature, 0.0))
+                                        prospect_frame = pd.DataFrame([raw_values])
+                                        standardized = prospect_scaler.transform(prospect_frame)
+                                        lifelines_frame = pd.DataFrame(standardized, columns=prospect_features)
+                                        lifelines_frame["pos_group"] = prospect["pos_group"]
+                                        partial_hazard = float(
+                                            prospect_result["fit"].predict_partial_hazard(lifelines_frame).iloc[0]
+                                        )
+                                        survival = float(
+                                            prospect_result["fit"].predict_survival_function(
+                                                lifelines_frame,
+                                                times=[float(survival_horizon)],
+                                            ).iloc[0, 0]
+                                        )
+                                        prospect_rows.append({
+                                            "display_name": prospect.get("display_name", "Prospect"),
+                                            "position": prospect.get("position", prospect["pos_group"]),
+                                            "pos_group": prospect["pos_group"],
+                                            "partial_hazard_score": partial_hazard,
+                                            "event_probability": 1 - survival,
+                                            "survival_probability": survival,
+                                        })
+                                    prospect_results = pd.DataFrame(prospect_rows)
+                                    prospect_results["within_position_rank"] = prospect_results.groupby("pos_group")[
+                                        "event_probability"
+                                    ].rank(
+                                        method="first",
+                                        ascending=(event_mode == "NFL participation dropout"),
+                                    ).astype(int)
+                                    st.subheader("Prospect eligibility ranking")
+                                    st.dataframe(
+                                        prospect_results.sort_values(
+                                            ["pos_group", "within_position_rank"]
+                                        ).round(4),
+                                        hide_index=True,
+                                        width="stretch",
+                                    )
+                                    st.download_button(
+                                        "Download prospect rankings (CSV)",
+                                        prospect_results.sort_values(
+                                            ["pos_group", "within_position_rank"]
+                                        ).to_csv(index=False),
+                                        "prospect_survival_rankings.csv",
+                                        "text/csv",
+                                    )
+                            except Exception as error:
+                                st.error(f"Prospect CSV could not be scored: {error}")
 
 # ---- Jerk and spectrum insights ------------------------------------------ #
 with tab_insights:

@@ -7,6 +7,160 @@ import nfl_data as nd
 
 
 class MovementTranslationMetricTests(unittest.TestCase):
+    def test_position_z_scores_and_size_explosiveness_features(self):
+        players = pd.DataFrame(
+            {
+                "position": ["EDGE", "EDGE", "RB", "RB"],
+                "weight": [250.0, 300.0, 200.0, 220.0],
+                "trk40_vmax": [20.0, 24.0, 19.0, 21.0],
+                "trk40_amax": [6.0, 10.0, 5.0, 7.0],
+            }
+        )
+
+        result = nd.add_size_explosiveness_features(
+            nd.add_position_z_scores(players, ["weight", "trk40_vmax", "trk40_amax"])
+        )
+
+        self.assertAlmostEqual(result.loc[0, "weight_z"], -1.0)
+        self.assertAlmostEqual(result.loc[1, "trk40_vmax_z"], 1.0)
+        self.assertAlmostEqual(result.loc[0, "peak_momentum"], 250 * 0.45359237 * 20 * 0.9144)
+        self.assertAlmostEqual(result.loc[1, "peak_force_proxy_n"], 300 * 0.45359237 * 10 * 0.9144)
+
+    def test_cox_player_index_maps_nfl_id_to_fit_frame_index(self):
+        fit_frame = pd.DataFrame(
+            {"x": [0.1, 0.2]},
+            index=[nd.cox_player_index(208), nd.cox_player_index(209)],
+        )
+
+        self.assertIn(nd.cox_player_index(208), fit_frame.index)
+        self.assertIn(nd.cox_player_index(209), fit_frame.index)
+
+    def test_build_cox_fit_frame_assigns_duration_event_and_strata_without_nans(self):
+        covariates = pd.DataFrame(
+            {"x": [0.1, 0.2, 0.3]},
+            index=["player_101", "player_202", "player_303"],
+        )
+
+        result = nd.build_cox_fit_frame(
+            covariates,
+            duration=[10, 20, 15],
+            event=[1, 0, 1],
+            strata=["WR", "DB", "WR"],
+        )
+
+        self.assertTrue(result[["T", "event", "pos_group"]].notna().all().all())
+        self.assertEqual(result["T"].tolist(), [10.0, 20.0, 15.0])
+        self.assertEqual(result["event"].tolist(), [1, 0, 1])
+    def test_cox_concordance_can_be_limited_to_strata(self):
+        result = nd.cox_concordance_index(
+            duration=[1, 2, 1, 2],
+            event=[1, 0, 1, 0],
+            risk_score=[0, 1, 0, 1],
+            strata=["A", "A", "B", "B"],
+        )
+
+        self.assertEqual(result, 0.0)
+
+    def test_summarize_participation_marks_dropout_and_censoring(self):
+        weeks = pd.DataFrame(
+            {
+                "nfl_id": [101, 101, 101, 101, 202],
+                "season": [2023, 2023, 2024, 2024, 2025],
+                "season_type": ["REG", "REG", "REG", "POST", "REG"],
+                "week": [2, 5, 1, 1, 8],
+            }
+        )
+
+        result = nd.summarize_participation(weeks).set_index("nfl_id")
+
+        self.assertEqual(result.loc[101, "event"], 1)
+        self.assertEqual(result.loc[101, "duration_weeks"], 40)
+        self.assertEqual(result.loc[101, "last_season_type"], "POST")
+        self.assertEqual(
+            result.loc[101, "participation_history"],
+            "2023 REG: 2,5; 2024 REG: 1; 2024 POST: 1",
+        )
+        self.assertEqual(result.loc[202, "event"], 0)
+        self.assertEqual(result.loc[202, "duration_weeks"], 1)
+
+    def test_team_game_duration_counts_distinct_team_games_since_draft(self):
+        team_games = pd.DataFrame(
+            {
+                "nfl_id": [101, 101, 101, 101, 202],
+                "season": [2023, 2023, 2024, 2024, 2024],
+                "season_type": ["REG", "REG", "REG", "POST", "REG"],
+                "week": [1, 2, 1, 1, 1],
+                "game_id": [1, 2, 3, 4, 9],
+            }
+        )
+
+        result = nd.team_game_duration(
+            nfl_id=101,
+            end_season=2024,
+            end_week=1,
+            draft_year=2023,
+            team_games=team_games,
+            end_season_type="REG",
+        )
+
+        self.assertEqual(result, 3)
+
+    def test_summarize_tracked_snap_milestones_uses_first_threshold_week(self):
+        game_plays = pd.DataFrame(
+            {
+                "nfl_id": [101, 101, 101, 202],
+                "game_id": [1, 2, 3, 4],
+                "play_id": [10, 20, 30, 40],
+                "season": [2023, 2023, 2024, 2024],
+                "season_type": ["REG", "REG", "REG", "REG"],
+                "week": [1, 2, 1, 10],
+                "has_ball_snap": [True, False, True, False],
+            }
+        )
+
+        result = nd.summarize_tracked_snap_milestones(game_plays, threshold=2).set_index("nfl_id")
+
+        self.assertEqual(result.loc[101, "event"], 1)
+        self.assertEqual(result.loc[101, "event_season"], 2024)
+        self.assertEqual(result.loc[101, "event_week"], 1)
+        self.assertEqual(result.loc[101, "tracked_snap_events"], 2)
+        self.assertEqual(result.loc[101, "duration_weeks"], 23)
+        self.assertEqual(result.loc[202, "event"], 0)
+
+    def test_tracked_snap_recurrent_intervals_create_repeated_events_and_censoring(self):
+        game_plays = pd.DataFrame(
+            {
+                "nfl_id": [101, 101, 101, 101, 101, 202, 202],
+                "game_id": [1, 1, 2, 2, 2, 1, 2],
+                "play_id": [1, 2, 1, 2, 3, 1, 1],
+                "season": [2024] * 7,
+                "season_type": ["REG"] * 7,
+                "week": [1, 1, 2, 2, 2, 1, 2],
+                "has_ball_snap": [True, True, True, True, True, True, False],
+            }
+        )
+        team_games = pd.DataFrame(
+            {
+                "nfl_id": [101, 101, 202, 202],
+                "game_id": [1, 2, 1, 2],
+                "season": [2024] * 4,
+                "season_type": ["REG"] * 4,
+                "week": [1, 2, 1, 2],
+            }
+        )
+
+        intervals, snap_width, max_snaps = nd.tracked_snap_recurrent_intervals(
+            game_plays, team_games, {101: 2024, 202: 2024}, k=3
+        )
+
+        self.assertEqual(snap_width, 2)
+        self.assertEqual(max_snaps, 5)
+        player_intervals = intervals[intervals["nfl_id"] == 101]
+        self.assertEqual(player_intervals["event"].tolist(), [1, 1, 1])
+        self.assertTrue((player_intervals["stop"] > player_intervals["start"]).all())
+        censored_intervals = intervals[intervals["nfl_id"] == 202]
+        self.assertEqual(censored_intervals["event"].tolist(), [0])
+
     def test_game_tracking_summary_aggregates_player_play_metrics(self):
         play_metrics = pd.DataFrame(
             {
