@@ -26,6 +26,42 @@ class MovementTranslationMetricTests(unittest.TestCase):
         self.assertAlmostEqual(result.loc[0, "peak_momentum"], 250 * 0.45359237 * 20 * 0.9144)
         self.assertAlmostEqual(result.loc[1, "peak_force_proxy_n"], 300 * 0.45359237 * 10 * 0.9144)
 
+    def test_summarize_tracking_adds_drill_family_specific_features(self):
+        attempts = pd.DataFrame(
+            {
+                "nfl_id": [101, 202, 303, 404],
+                "drill_type": ["SKILL_DRILLS_WR", "SKILL_DRILLS_DB", "SKILL_DRILLS_OL", "FORTY_YARD_DASH"],
+                "drill_name": ["CURL_ROUTE_RIGHT", "W_DRILL", "PASS_RUSH_DRILL", "FORTY_YARD_DASH"],
+                "attempt": [1, 1, 1, 1],
+                "max_speed": [8.0, 7.0, 6.0, 20.0],
+                "min_speed": [1.0, 1.0, 0.5, 1.0],
+                "mean_speed": [4.0, 4.0, 3.0, 12.0],
+                "max_accel": [4.0, 3.0, 5.0, 6.0],
+                "min_accel": [-2.0, -3.0, -1.0, 0.0],
+                "mean_accel": [0.5, 0.4, 0.8, 2.0],
+                "mean_jerk": [1.0, 1.2, 0.8, 0.5],
+                "max_abs_jerk": [4.0, 5.0, 3.0, 2.0],
+                "max_angle": [90.0, 120.0, 30.0, 10.0],
+                "total_dist": [30.0, 25.0, 15.0, 40.0],
+                "duration": [4.0, 3.0, 2.0, 5.0],
+                "first_half_second_max_accel": [2.0, 1.5, 4.0, 5.0],
+                "final_quarter_mean_speed": [4.0, 3.0, 2.5, 18.0],
+                "sharp_turn_count": [3, 4, 1, 0],
+                "mean_turn_speed": [5.0, 4.0, 2.0, np.nan],
+                "path_efficiency": [0.5, 0.4, 0.8, 1.0],
+            }
+        )
+
+        result = nd.summarize_tracking(attempts).set_index("nfl_id")
+
+        self.assertEqual(result.loc[101, "route_direction_change_count"], 3)
+        self.assertAlmostEqual(result.loc[101, "route_turn_speed_retention"], 5 / 8)
+        self.assertEqual(result.loc[202, "agility_direction_change_count"], 4)
+        self.assertEqual(result.loc[303, "trench_first_step_accel"], 4.0)
+        self.assertEqual(result.loc[404, "sprint_first_half_second_accel"], 5.0)
+        self.assertAlmostEqual(result.loc[404, "sprint_speed_retention"], 18 / 20)
+        self.assertTrue(pd.isna(result.loc[303, "route_direction_change_count"]))
+
     def test_cox_player_index_maps_nfl_id_to_fit_frame_index(self):
         fit_frame = pd.DataFrame(
             {"x": [0.1, 0.2]},

@@ -148,6 +148,13 @@ DRILL_ALIASES = {
     "LINE": "LINE_DRILL",
 }
 
+DRILL_SPECIALIZED_FEATURES = [
+    "route_direction_change_count", "route_turn_speed_retention", "route_path_efficiency",
+    "agility_direction_change_count", "agility_turn_speed_retention", "agility_path_efficiency",
+    "trench_first_step_accel", "trench_path_efficiency",
+    "sprint_first_half_second_accel", "sprint_speed_retention",
+]
+
 
 # --------------------------------------------------------------------------- #
 # Loading
@@ -675,16 +682,44 @@ def within_group_percentile(df: pd.DataFrame, col: str, by: str = "position",
 
 
 def load_tracking_summary(engine) -> pd.DataFrame:
-    """One row per player × drill with aggregate features (PLAYER entities only)."""
+    """One row per player × drill with generic and drill-specific features."""
     sql = """
     WITH tracking AS (
-        SELECT nfl_id, drill_name, attempt, "time", s, a, dis, dir,
+        SELECT nfl_id, drill_type, drill_name, attempt, "time", x, y, s, a, dis, dir,
                LAG(a) OVER (
                    PARTITION BY nfl_id, drill_name, attempt ORDER BY "time"
                ) AS previous_accel,
+               LAG(x) OVER (
+                   PARTITION BY nfl_id, drill_name, attempt ORDER BY "time"
+               ) AS previous_x,
+               LAG(y) OVER (
+                   PARTITION BY nfl_id, drill_name, attempt ORDER BY "time"
+               ) AS previous_y,
                LAG("time") OVER (
                    PARTITION BY nfl_id, drill_name, attempt ORDER BY "time"
-               ) AS previous_time
+               ) AS previous_time,
+               FIRST_VALUE(x) OVER (
+                   PARTITION BY nfl_id, drill_name, attempt ORDER BY "time"
+               ) AS start_x,
+               FIRST_VALUE(y) OVER (
+                   PARTITION BY nfl_id, drill_name, attempt ORDER BY "time"
+               ) AS start_y,
+               LAST_VALUE(x) OVER (
+                   PARTITION BY nfl_id, drill_name, attempt ORDER BY "time"
+                   ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+               ) AS end_x,
+               LAST_VALUE(y) OVER (
+                   PARTITION BY nfl_id, drill_name, attempt ORDER BY "time"
+                   ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+               ) AS end_y,
+               EXTRACT(EPOCH FROM ("time" - MIN("time") OVER (
+                   PARTITION BY nfl_id, drill_name, attempt
+               ))) AS elapsed_s,
+               EXTRACT(EPOCH FROM (MAX("time") OVER (
+                   PARTITION BY nfl_id, drill_name, attempt
+               ) - MIN("time") OVER (
+                   PARTITION BY nfl_id, drill_name, attempt
+               ))) AS duration_s
         FROM combine_tracking
         WHERE entity_type = 'PLAYER'
     ),
@@ -702,17 +737,34 @@ def load_tracking_summary(engine) -> pd.DataFrame:
                CASE WHEN ABS(direction_delta) > 180
                     THEN 360 - ABS(direction_delta)
                     ELSE ABS(direction_delta)
-               END AS turn_angle
+                 END AS turn_angle,
+                 SQRT(POWER(x - previous_x, 2) + POWER(y - previous_y, 2)) AS segment_distance,
+                 elapsed_s / NULLIF(duration_s, 0) AS elapsed_fraction
         FROM deltas
+    ),
+    turn_episodes AS (
+        SELECT *,
+               CASE WHEN turn_angle >= 45
+                         AND COALESCE(LAG(turn_angle) OVER (
+                             PARTITION BY nfl_id, drill_name, attempt ORDER BY "time"
+                         ), 0) < 45
+                    THEN 1 ELSE 0 END AS turn_start
+        FROM frames
     )
-    SELECT nfl_id, drill_name, attempt,
+            SELECT nfl_id, drill_type, drill_name, attempt,
            MAX(s) AS max_speed, MIN(s) AS min_speed, AVG(s) AS mean_speed,
            MAX(a) AS max_accel, MIN(a) AS min_accel, AVG(a) AS mean_accel,
            AVG(jerk) AS mean_jerk, MAX(ABS(jerk)) AS max_abs_jerk,
            MAX(turn_angle) AS max_angle, SUM(dis) AS total_dist,
-           EXTRACT(EPOCH FROM (MAX("time") - MIN("time"))) AS duration
-    FROM frames
-    GROUP BY nfl_id, drill_name, attempt
+                EXTRACT(EPOCH FROM (MAX("time") - MIN("time"))) AS duration,
+                MAX(a) FILTER (WHERE elapsed_s <= 0.5) AS first_half_second_max_accel,
+                AVG(s) FILTER (WHERE elapsed_fraction >= 0.75) AS final_quarter_mean_speed,
+                   SUM(turn_start) AS sharp_turn_count,
+                AVG(s) FILTER (WHERE turn_angle >= 45) AS mean_turn_speed,
+                SQRT(POWER(MAX(end_x) - MAX(start_x), 2) + POWER(MAX(end_y) - MAX(start_y), 2))
+                 / NULLIF(SUM(segment_distance), 0) AS path_efficiency
+    FROM turn_episodes
+            GROUP BY nfl_id, drill_type, drill_name, attempt
     """
     with engine.connect() as conn:
         raw = pd.read_sql(text(sql), conn)
@@ -722,28 +774,76 @@ def load_tracking_summary(engine) -> pd.DataFrame:
 def summarize_tracking(raw: pd.DataFrame) -> pd.DataFrame:
     raw = raw.copy()
     raw["drill_name"] = raw["drill_name"].replace(DRILL_ALIASES)
-    for c in ["max_speed", "min_speed", "mean_speed", "max_accel", "min_accel",
-              "mean_accel", "mean_jerk", "max_abs_jerk", "max_angle", "total_dist", "duration"]:
+    if "drill_type" not in raw:
+        raw["drill_type"] = ""
+    raw["drill_type"] = raw["drill_type"].fillna("").astype(str)
+    numeric_columns = [
+        "max_speed", "min_speed", "mean_speed", "max_accel", "min_accel", "mean_accel",
+        "mean_jerk", "max_abs_jerk", "max_angle", "total_dist", "duration",
+        "first_half_second_max_accel", "final_quarter_mean_speed", "sharp_turn_count",
+        "mean_turn_speed", "path_efficiency",
+    ]
+    for c in numeric_columns:
+        if c not in raw:
+            raw[c] = np.nan
         raw[c] = pd.to_numeric(raw[c], errors="coerce")
     out = (
         raw.groupby(["nfl_id", "drill_name"])
-        .agg(max_speed=("max_speed", "max"), max_accel=("max_accel", "max"),
+        .agg(drill_type=("drill_type", lambda values: ",".join(sorted(set(values.dropna()) - {""}))),
+             max_speed=("max_speed", "max"), max_accel=("max_accel", "max"),
              min_speed=("min_speed", "min"), mean_speed=("mean_speed", "mean"),
              min_accel=("min_accel", "min"), mean_accel=("mean_accel", "mean"),
              mean_jerk=("mean_jerk", "mean"), max_abs_jerk=("max_abs_jerk", "max"),
              max_angle=("max_angle", "max"),
              duration=("duration", "min"), total_dist=("total_dist", "mean"),
+             first_half_second_max_accel=("first_half_second_max_accel", "max"),
+             final_quarter_mean_speed=("final_quarter_mean_speed", "mean"),
+             sharp_turn_count=("sharp_turn_count", "mean"),
+             mean_turn_speed=("mean_turn_speed", "mean"),
+             path_efficiency=("path_efficiency", "mean"),
              attempts=("attempt", "nunique"))
         .reset_index()
     )
+    type_name = out["drill_type"].str.upper()
+    drill_name = out["drill_name"].str.upper()
+    route_mask = (
+        type_name.str.contains(r"SKILL_DRILLS_(?:WR|TE|DB)", regex=True)
+        | drill_name.str.contains(r"ROUTE|GAUNTLET|OVER_SHOULDER|CIRCUS|CATCH", regex=True)
+    )
+    agility_mask = drill_name.str.contains(
+        r"THREE_CONE|SHUTTLE|W_DRILL|BOX_DRILL|BACK_PEDAL|TRANSITION|TERYL|REACTION|AGILITY",
+        regex=True,
+    ) & ~type_name.str.contains(r"SKILL_DRILLS_(?:OL|DL)", regex=True)
+    trench_mask = type_name.str.contains(r"SKILL_DRILLS_(?:OL|DL)", regex=True) | drill_name.str.contains(
+        r"PASS_RUSH|PULL_DRILL|BLOCK|FIVE_YARD_WAVE|FRONT_START", regex=True
+    )
+    sprint_mask = type_name.str.contains("FORTY_YARD_DASH", regex=False)
+
+    out["route_direction_change_count"] = out["sharp_turn_count"].where(route_mask)
+    out["route_turn_speed_retention"] = (
+        out["mean_turn_speed"] / out["max_speed"].replace(0, np.nan)
+    ).where(route_mask)
+    out["route_path_efficiency"] = out["path_efficiency"].where(route_mask)
+    out["agility_direction_change_count"] = out["sharp_turn_count"].where(agility_mask)
+    out["agility_turn_speed_retention"] = (
+        out["mean_turn_speed"] / out["max_speed"].replace(0, np.nan)
+    ).where(agility_mask)
+    out["agility_path_efficiency"] = out["path_efficiency"].where(agility_mask)
+    out["trench_first_step_accel"] = out["first_half_second_max_accel"].where(trench_mask)
+    out["trench_path_efficiency"] = out["path_efficiency"].where(trench_mask)
+    out["sprint_first_half_second_accel"] = out["first_half_second_max_accel"].where(sprint_mask)
+    out["sprint_speed_retention"] = (
+        out["final_quarter_mean_speed"] / out["max_speed"].replace(0, np.nan)
+    ).where(sprint_mask)
     return out
 
 
 def pivot_drills(
     summary: pd.DataFrame,
     drills: list[str],
-    feats=("max_speed", "max_accel", "max_angle", "mean_speed", "min_speed",
-           "mean_accel", "min_accel", "mean_jerk", "max_abs_jerk", "duration", "total_dist"),
+        feats=("max_speed", "max_accel", "max_angle", "mean_speed", "min_speed",
+            "mean_accel", "min_accel", "mean_jerk", "max_abs_jerk", "duration", "total_dist",
+            *DRILL_SPECIALIZED_FEATURES),
 ) -> pd.DataFrame:
     if not drills:
         return pd.DataFrame(columns=["nfl_id"])

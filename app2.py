@@ -256,9 +256,10 @@ for c in f_need:
 
 UTILITY_COLS = ["movement_translation_skill_index", "movement_translation_trench_index"]
 NUMERIC = [c for c in (nd.COMBINE_RAW + nd.COMBINE_DERIVED + nd.COMBINE_PCT + nd.TRACK40 + nd.GAME_TRACK + DRILL_COLS
+                       + COX_DERIVED_FEATURES
                        + nd.DRAFT_NUM + nd.CAREER_RAW + nd.CAREER_DERIVED + UTILITY_COLS) if c in df.columns]
 CAREER_COLS = [c for c in nd.CAREER_RAW + nd.CAREER_DERIVED if c in df.columns]
-FEATURE_COLS = [c for c in nd.COMBINE_RAW + nd.COMBINE_DERIVED + nd.COMBINE_PCT + nd.TRACK40 + nd.GAME_TRACK + DRILL_COLS + UTILITY_COLS
+FEATURE_COLS = [c for c in nd.COMBINE_RAW + nd.COMBINE_DERIVED + nd.COMBINE_PCT + nd.TRACK40 + nd.GAME_TRACK + DRILL_COLS + COX_DERIVED_FEATURES + UTILITY_COLS
                 if c in df.columns]
 CATS = [c for c in nd.CATEGORICAL if c in df.columns]
 HOVER = [c for c in ["display_name", "position", "draft_year", "draft_overall_pick"] if c in df.columns]
@@ -267,6 +268,7 @@ CORRELATION_GROUPS = {
     "Derived ratios & indices": nd.COMBINE_DERIVED,
     "40-yard tracking": nd.TRACK40,
     "Selected drill tracking": DRILL_COLS,
+    "Position-adjusted & size/explosiveness": COX_DERIVED_FEATURES,
     "NFL game tracking (2023–2025)": nd.GAME_TRACK,
     "NFL career outcomes": CAREER_COLS,
     "Draft context": ["draft_overall_pick", "draft_round", "draft_pick_within_round", "undrafted"],
